@@ -1,0 +1,75 @@
+import json
+import unittest
+from datetime import date
+from decimal import Decimal
+from urllib.error import HTTPError
+
+from ilfa.generation import GigaChatClient, GenerationError, build_context, generate_draft, validate_message
+from ilfa.model import Service, Visit
+from ilfa.rules import Candidate, Signal, RETURN, REVIEW
+
+
+def candidate(rule=RETURN):
+    visit=Visit(773,date(2025,1,1),"Секретная Фамилия",[Service("Уникальная услуга врача",Decimal(99000))])
+    return Candidate(visit.patient,Signal(rule,90,visit,visit.services[0].name,400,"Текст шаблона"),())
+
+
+SAFE="Здравствуйте! Это клиника «Ильфа». Подобрать удобное время повторного визита?"
+
+
+class GenerationTests(unittest.TestCase):
+    def test_only_allowlisted_context_leaves_application(self):
+        requests=[]
+        def transport(url,headers,body):
+            requests.append((url,headers,json.loads(body)))
+            return {"choices":[{"finish_reason":"stop","message":{"content":json.dumps({"text":SAFE})}}]}
+        client=GigaChatClient(access_token="test-token",transport=transport)
+        result=generate_draft(candidate(),client=client,verified=True)
+        self.assertEqual(result.provider,"GigaChat")
+        payload=json.dumps(requests,ensure_ascii=False)
+        for secret in ("Секретная","Фамилия","773","99000","Уникальная","2025-01-01"):
+            self.assertNotIn(secret,payload)
+
+    def test_internal_checks_and_unverified_contacts_never_reach_provider(self):
+        with self.assertRaises(GenerationError): generate_draft(candidate(),verified=False)
+        with self.assertRaises(GenerationError): build_context(candidate(REVIEW))
+
+    def test_bad_contents_schema_truncation_and_http_use_fallback(self):
+        answers=[{"choices":[{"finish_reason":"length","message":{"content":"{}"}}]},
+                 {"choices":[{"finish_reason":"stop","message":{"content":json.dumps({"text":"Скидка 50%"})}}]},
+                 {"choices":[{"finish_reason":"stop","message":{"content":json.dumps({"text":SAFE,"extra":True})}}]},
+                 {"error":"bad"}]
+        for answer in answers:
+            client=GigaChatClient(access_token="x",transport=lambda *a:answer)
+            result=generate_draft(candidate(),client=client,verified=True)
+            self.assertEqual(result.provider,"Шаблон")
+            self.assertTrue(result.fallback_reason)
+        def failed(*args): raise HTTPError("https://test",429,"quota",{},None)
+        result=generate_draft(candidate(),client=GigaChatClient(access_token="x",transport=failed),verified=True)
+        self.assertIn("429",result.fallback_reason)
+
+    def test_oauth_token_is_cached_and_expired_401_refreshes_once(self):
+        calls=[]
+        def transport(url,headers,body):
+            calls.append(url)
+            if url.endswith("oauth"):
+                return {"access_token":"new","expires_at":9999999999999}
+            if headers["Authorization"]=="Bearer old":
+                raise HTTPError(url,401,"expired",{},None)
+            return {"choices":[{"finish_reason":"stop","message":{"content":json.dumps({"text":SAFE})}}]}
+        client=GigaChatClient(credentials="test",access_token="old",transport=transport)
+        self.assertEqual(client.generate(build_context(candidate())),SAFE)
+        self.assertEqual(client.generate(build_context(candidate())),SAFE)
+        self.assertEqual(sum(u.endswith("oauth") for u in calls),1)
+
+    def test_sms_limits_and_unsafe_text(self):
+        context=build_context(candidate(),"SMS")
+        for text in ("Ильфа "*40,"Ильфа: у вас кариес. Запишитесь.","Ильфа: визит https://bad.test", ""):
+            with self.assertRaises(GenerationError): validate_message(text,context)
+        self.assertEqual(validate_message(SAFE,context),SAFE)
+
+    def test_tls_cannot_be_silently_disabled(self):
+        with self.assertRaises(GenerationError): GigaChatClient(base_url="http://untrusted")
+
+
+if __name__=="__main__": unittest.main()

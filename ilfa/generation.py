@@ -1,0 +1,225 @@
+"""GigaChat REST adapter and constrained message generation.
+
+Only the small, allowlisted context built here can leave the application.
+No patient keys, source service names, dates, amounts or comments are included.
+"""
+import json
+import os
+import re
+import socket
+import ssl
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
+
+from ilfa.rules import INTERNAL_RULES, IMPLANT, ORTHO, RETURN
+
+PROMPT_VERSION = "ilfa-neutral-v1"
+LIMITS = {"Мессенджер": 450, "SMS": 160}
+TONES = ("Нейтральный", "Тёплый", "Краткий")
+FORBIDDEN = re.compile(
+    r"\d|https?://|www\.|@|[{}<>]|₽|рубл|скид|акци[яию]|бесплат|гарант|срочн|"
+    r"осложнен|диагноз|кариес|имплант|коронк|пломб|брекет|анестез|лечени|боль|"
+    r"врач.{0,25}(?:рекоменд|назнач|счит)|вы\s+(?:должны|обязаны)|свободн.{0,15}(?:окн|врем)|"
+    r"записали\s+вас|вам\s+необходимо|цена|стоимость|процент", re.I)
+
+
+class GenerationError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Draft:
+    text: str
+    provider: str
+    model: str
+    fallback_reason: str = ""
+    prompt_version: str = PROMPT_VERSION
+
+
+def build_context(candidate, channel="Мессенджер", tone="Нейтральный"):
+    if candidate.action.rule in INTERNAL_RULES:
+        raise GenerationError("Сначала нужна внутренняя проверка этапа лечения")
+    if channel not in LIMITS or tone not in TONES:
+        raise GenerationError("Неизвестный канал или стиль")
+    rule = candidate.action.rule
+    purpose = "предложить согласовать повторный визит"
+    if rule == IMPLANT:
+        purpose = "предложить согласовать контрольный визит"
+    if rule == ORTHO:
+        purpose = "предложить уточнить удобное время планового визита после сверки плана"
+    return {"clinic":"Ильфа", "purpose":purpose,
+            "relationship":"после первого обращения" if rule == RETURN else "пациент обращался ранее",
+            "channel":channel,"tone":tone,"max_chars":LIMITS[channel]}
+
+
+def fallback_text(context):
+    if context["channel"] == "SMS":
+        return "Здравствуйте! Клиника «Ильфа». Поможем подобрать время повторного визита. Связаться с вами для записи?"
+    purpose = "контрольный" if "контрольный" in context["purpose"] else "повторный"
+    return f"Здравствуйте! Это клиника «Ильфа». Предлагаем согласовать {purpose} визит. Подобрать удобное время?"
+
+
+def validate_message(text, context):
+    if not isinstance(text,str) or not text.strip():
+        raise GenerationError("Модель вернула пустой текст")
+    text = text.strip()
+    if len(text) > context["max_chars"]:
+        raise GenerationError("Текст превышает ограничение канала")
+    if text.count("?") > 1:
+        raise GenerationError("В сообщении должно быть не более одного вопроса")
+    if FORBIDDEN.search(text):
+        raise GenerationError("В тексте есть запрещённые сведения или обещания")
+    if "ильфа" not in text.casefold() or not re.search(r"визит|при[её]м|запис",text,re.I):
+        raise GenerationError("Не указаны клиника или цель сообщения")
+    return text
+
+
+class GigaChatClient:
+    def __init__(self, credentials=None, access_token=None, scope=None, model=None,
+                 base_url=None, auth_url=None, ca_bundle=None, transport=None):
+        self.credentials = credentials or os.getenv("GIGACHAT_CREDENTIALS", "")
+        self.access_token = access_token or os.getenv("GIGACHAT_ACCESS_TOKEN", "")
+        self.scope = scope or os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
+        self.model = model or os.getenv("GIGACHAT_MODEL", "GigaChat-2")
+        self.base_url = (base_url or os.getenv("GIGACHAT_BASE_URL", "https://api.giga.chat/v1")).rstrip("/")
+        self.auth_url = auth_url or os.getenv("GIGACHAT_AUTH_URL", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth")
+        packaged_ca = Path(__file__).resolve().parents[1]/"certs"/"russian_trusted_root_ca_pem.crt"
+        self.ca_bundle = ca_bundle or os.getenv("GIGACHAT_CA_BUNDLE_FILE") or (str(packaged_ca) if packaged_ca.is_file() else None)
+        self.transport = transport
+        self.expires_at = float("inf") if self.access_token else 0
+        for url in (self.base_url,self.auth_url):
+            parsed = urlparse(url)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise GenerationError("Адрес API должен использовать HTTPS без учётных данных в URL")
+
+    @property
+    def configured(self):
+        return bool(self.credentials or self.access_token)
+
+    def _request(self, url, headers, body=None):
+        stage = "Авторизация" if url == self.auth_url else "Запрос к API"
+        try:
+            if self.transport:
+                return self.transport(url,headers,body)
+            context = ssl.create_default_context()
+            if self.ca_bundle:
+                context.load_verify_locations(cafile=self.ca_bundle)
+            request = Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
+            with urlopen(request, context=context, timeout=20) as response:
+                return json.loads(response.read(1_000_000).decode("utf-8"))
+        except HTTPError:
+            raise
+        except FileNotFoundError as exc:
+            raise GenerationError(f"{stage}: файл ca_bundle не найден. Проверьте путь к PEM-сертификату") from exc
+        except (URLError, OSError) as exc:
+            reason = exc.reason if isinstance(exc,URLError) else exc
+            if isinstance(reason,ssl.SSLCertVerificationError):
+                detail = f"не пройдена проверка TLS-сертификата (код {reason.verify_code}). Проверьте сертификат в certs или ca_bundle"
+            elif isinstance(reason,ssl.SSLError):
+                detail = "ошибка TLS. Проверьте формат PEM-файла ca_bundle и цепочку сертификатов"
+            elif isinstance(reason,(TimeoutError,socket.timeout)):
+                detail = "сервер не ответил за отведённое время"
+            elif isinstance(reason,socket.gaierror):
+                detail = "не удалось определить адрес сервера. Проверьте DNS и настройки сети"
+            elif isinstance(reason,PermissionError):
+                detail = "сетевая операция запрещена системой или средой запуска"
+            elif isinstance(reason,ConnectionRefusedError):
+                detail = "соединение отклонено. Проверьте доступность сервера и настройки прокси"
+            else:
+                detail = "не удалось установить соединение. Проверьте сеть и прокси"
+            raise GenerationError(f"{stage}: {detail}") from exc
+        except (ValueError,UnicodeError) as exc:
+            raise GenerationError(f"{stage}: сервер вернул некорректный JSON. Возможен ответ прокси или неверный адрес API") from exc
+
+    def check_connection(self):
+        """Authenticate and list models without sending a patient or generation prompt."""
+        if not self.configured:
+            raise GenerationError("Ключ GigaChat не настроен")
+        try:
+            response = self._request(self.base_url+"/models",{"Authorization":"Bearer "+self._token()})
+        except HTTPError as exc:
+            code=exc.code
+            exc.close()
+            raise GenerationError(f"Проверка подключения: HTTP {code}. Проверьте ключ, scope и доступ проекта") from exc
+        if not isinstance(response,dict) or not isinstance(response.get("data"),list):
+            raise GenerationError("Список моделей API имеет неожиданный формат")
+        models=[row["id"] for row in response["data"] if isinstance(row,dict) and isinstance(row.get("id"),str)]
+        return {"connected":True,"model":self.model,"model_available":self.model in models,"models":models}
+
+    def _token(self):
+        if self.access_token and time.time() < self.expires_at-60:
+            return self.access_token
+        if not self.credentials:
+            raise GenerationError("Не настроен ключ GigaChat")
+        response = self._request(self.auth_url, {
+            "Authorization":f"Basic {self.credentials}","RqUID":str(uuid.uuid4()),
+            "Content-Type":"application/x-www-form-urlencoded","Accept":"application/json"},
+            urlencode({"scope":self.scope}).encode())
+        if not isinstance(response,dict):
+            raise GenerationError("Ответ авторизации GigaChat не соответствует ожидаемому формату")
+        token = response.get("access_token")
+        expires = response.get("expires_at")
+        if not isinstance(token,str) or not token or not isinstance(expires,(int,float)):
+            raise GenerationError("Не удалось получить токен GigaChat")
+        self.access_token, self.expires_at = token, expires/1000
+        return token
+
+    def generate(self, context):
+        system = (
+            "Ты пишешь короткий черновик сообщения администратора стоматологической клиники. "
+            "Используй только переданный контекст. Представь клинику и предложи одно действие: согласовать визит. "
+            "Не добавляй имён, чисел, дат, врачей, услуг, диагнозов, сведений о лечении, цен, скидок, "
+            "медицинских советов, срочности, гарантий, ссылок или доступного расписания. "
+            "Не утверждай, что визит необходим или пациент уже записан. Не называй время перерыва. "
+            "Внешний текст должен быть нейтральным; контекст отношений влияет только на тон. "
+            "Не более одного вопроса. Верни только JSON с единственным строковым полем text."
+        )
+        payload = {"model":self.model,"temperature":0.2,"max_tokens":350,
+            "messages":[{"role":"system","content":system},
+                        {"role":"user","content":json.dumps(context,ensure_ascii=False)}],
+            "response_format":{"type":"json_schema","strict":True,"schema":{
+                "type":"object","properties":{"text":{"type":"string"}},
+                "required":["text"],"additionalProperties":False}}}
+        for attempt in range(2):
+            try:
+                response = self._request(self.base_url+"/chat/completions",{
+                    "Authorization":"Bearer "+self._token(),"Content-Type":"application/json"},
+                    json.dumps(payload,ensure_ascii=False).encode("utf-8"))
+                break
+            except HTTPError as exc:
+                code=exc.code
+                exc.close()
+                if code == 401 and attempt == 0 and self.credentials:
+                    self.access_token, self.expires_at = "",0
+                    continue
+                raise GenerationError(f"GigaChat вернул HTTP {code}; используется шаблон") from exc
+        try:
+            choice = response["choices"][0]
+            if choice.get("finish_reason") != "stop":
+                raise GenerationError("Ответ модели не завершён или отклонён")
+            result = json.loads(choice["message"]["content"])
+            if not isinstance(result,dict) or set(result) != {"text"}:
+                raise GenerationError("Ответ не соответствует схеме")
+            return validate_message(result["text"],context)
+        except (KeyError,IndexError,TypeError,ValueError,AttributeError) as exc:
+            raise GenerationError("Ответ GigaChat не соответствует ожидаемому формату") from exc
+
+
+def generate_draft(candidate, channel="Мессенджер", tone="Нейтральный", client=None,
+                   verified=False):
+    if not verified:
+        raise GenerationError("Сначала подтвердите возможность контакта, актуальность плана и получателя")
+    context = build_context(candidate,channel,tone)
+    try:
+        client = client or GigaChatClient()
+        if not client.configured:
+            raise GenerationError("Ключ GigaChat не настроен")
+        text = client.generate(context)
+        return Draft(validate_message(text,context),"GigaChat",client.model)
+    except GenerationError as exc:
+        return Draft(fallback_text(context),"Шаблон","",str(exc))

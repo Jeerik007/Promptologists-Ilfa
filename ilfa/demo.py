@@ -28,6 +28,6 @@ def demo_visits() -> list[Visit]:
         (1301, "Н", 17, [("Приём врача-стоматолога", 2300)]),
     ]
     return [
-        Visit(i, DEMO_DATE - timedelta(days=days), patient, [Service(s, Decimal(a)) for s, a in lines])
+        Visit(i, DEMO_DATE - timedelta(days=days), patient, [Service(s, Decimal(a), Decimal(1)) for s, a in lines])
         for i, patient, days, lines in rows
     ]

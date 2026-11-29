@@ -6,6 +6,9 @@ from pathlib import Path
 from ilfa.analysis import analyze, assign_pilot, project_effect
 from ilfa.importer import read_xls_batch, read_xlsx
 from ilfa.rules import REVIEW, calibration, contact_queue, group_visits
+from ilfa.rules import INTERNAL_RULES
+from ilfa.economics import observed_economics
+from ilfa.model import visits_compatible
 
 
 def audit(workbook: Path, xls: Path | None) -> dict:
@@ -15,9 +18,10 @@ def audit(workbook: Path, xls: Path | None) -> dict:
     start, end = min(v.day for v in visits), max(v.day for v in visits)
     groups = group_visits(visits)
     threshold, intervals, eligible = calibration(groups, end)
-    queue = contact_queue(groups, end, threshold)
+    queue = contact_queue(groups, end, threshold, history_review=True)
     metrics = analyze(visits, groups, end, queue)
-    groups_pilot = Counter(assign_pilot([c for c in queue if c.action.rule != REVIEW]).values())
+    groups_pilot = Counter(assign_pilot([c for c in queue if c.action.rule not in INTERNAL_RULES]).values())
+    economics = observed_economics(visits,end)
     check = round(metrics["avg_check"] or 0)
     report = {
         "start": start.isoformat(),
@@ -39,6 +43,9 @@ def audit(workbook: Path, xls: Path | None) -> dict:
             (lift, *project_effect(groups_pilot["Контакт"], check, .45, 60, lift))
             for lift in (.02, .05, .08)
         ],
+        "economics": {k:economics[k] for k in ("revenue","patient_stats","top20_share","months","ltv_windows","retention")},
+        "top_services_by_revenue": [{k:r[k] for k in ("service","category","lines","patients","revenue")}
+                                    for r in economics["services"][:10]],
     }
     if xls:
         xls_visits = read_xls_batch([xls])
@@ -50,7 +57,11 @@ def audit(workbook: Path, xls: Path | None) -> dict:
             "ids_in_both": len(intersection),
             "xlsx_only": len(xlsx_index.keys() - xls_index.keys()),
             "xls_only": len(xls_index.keys() - xlsx_index.keys()),
-            "mismatched_cards": sum(xls_index[i] != xlsx_index[i] for i in intersection),
+            "mismatched_cards": sum(not visits_compatible(xls_index[i], xlsx_index[i]) for i in intersection),
+            "quantity_verified_cards": sum(bool(xlsx_index[i].services) and
+                all(a.quantity is not None and b.quantity is not None
+                    for a,b in zip(xls_index[i].services,xlsx_index[i].services))
+                and visits_compatible(xls_index[i],xlsx_index[i]) for i in intersection),
         }
     return report
 

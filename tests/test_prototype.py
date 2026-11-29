@@ -1,4 +1,5 @@
 import unittest
+from importlib.util import find_spec
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -8,11 +9,12 @@ from ilfa.analysis import analyze, assign_pilot, project_effect
 from ilfa.demo import DEMO_DATE, demo_visits
 from ilfa.model import Service, Visit
 from ilfa.rules import IMPLANT, RETURN, REVIEW, calibration, contact_queue, group_visits
-from ilfa.storage import import_visits, read_visits
 
 
 class PrototypeTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec("duckdb"), "Нужен установленный duckdb для проверки хранения")
     def test_reimport_preserves_a_multiline_visit_and_empty_card(self):
+        from ilfa.storage import import_visits, read_visits
         with TemporaryDirectory() as directory:
             db = Path(directory) / "test.duckdb"
             visits = demo_visits()
@@ -25,7 +27,9 @@ class PrototypeTests(unittest.TestCase):
             self.assertEqual(loaded[501].services, [])
             self.assertIsNone(loaded[501].revenue)
 
+    @unittest.skipUnless(find_spec("duckdb"), "Нужен установленный duckdb для проверки хранения")
     def test_conflict_does_not_write_part_of_the_batch(self):
+        from ilfa.storage import import_visits, read_visits
         with TemporaryDirectory() as directory:
             db = Path(directory) / "test.duckdb"
             old = Visit(1, DEMO_DATE, "А")

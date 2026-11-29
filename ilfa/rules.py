@@ -5,12 +5,18 @@ from datetime import date, timedelta
 from math import ceil
 
 from ilfa.model import Visit
+from ilfa.catalog import HYGIENE_PATTERN, ORTHO_PATTERN
 
 
 RETURN = "Вернуть после одного визита"
 IMPLANT = "Предложить контроль после имплантации"
 REVIEW = "Проверить этап лечения"
-RULES = (REVIEW, IMPLANT, RETURN)
+HISTORY_REVIEW = "Сверить более ранний этап лечения"
+ORTHO = "Сверить плановый ортодонтический визит"
+HYGIENE = "Предложить повторный визит после гигиены"
+REGULAR = "Вернуть ранее постоянного пациента"
+RULES = (REVIEW, HISTORY_REVIEW, IMPLANT, ORTHO, HYGIENE, REGULAR, RETURN)
+INTERNAL_RULES = (REVIEW, HISTORY_REVIEW)
 DEFAULT_IMPLANT_DAYS = 365
 DEFAULT_REVIEW_DAYS = 30
 CALIBRATION_WINDOW = 180
@@ -39,6 +45,10 @@ class Signal:
             REVIEW: "В последнем визите с услугами есть временная работа или первый этап.",
             IMPLANT: "В карточке есть явно записанная установка имплантата.",
             RETURN: "В выгрузке есть одна карточка с указанной услугой и без более поздних карточек.",
+            HISTORY_REVIEW: "В истории есть временная работа или первый этап; последующие визиты не подтверждают его завершение.",
+            ORTHO: "В истории есть явно записанная плановая ортодонтическая коррекция. Срок — настройка для сверки.",
+            HYGIENE: "В истории есть профессиональная гигиена. Повторный визит требует сверки с планом клиники.",
+            REGULAR: "Есть не менее трёх разных дней с услугами и длительный перерыв после последней карточки.",
         }
         return f"{descriptions[self.rule]} {base}"
 
@@ -53,7 +63,7 @@ class Candidate:
     def priority_note(self):
         if not self.other:
             return "Сработало одно правило."
-        if self.action.rule == REVIEW:
+        if self.action.rule in INTERNAL_RULES:
             return "Сначала сотрудник сверяет статус лечения. Затем он решает, уместно ли приглашение."
         return "Контроль по конкретной услуге имеет приоритет перед общим приглашением."
 
@@ -102,9 +112,14 @@ def latest_match(visits: list[Visit], pattern):
 def contact_queue(
     groups: dict[str, list[Visit]], as_of: date, return_days: int,
     implant_days: int = DEFAULT_IMPLANT_DAYS, review_days: int = DEFAULT_REVIEW_DAYS,
+    *, hygiene_days: int = 180, ortho_days: int = 60, regular_days: int = 180,
+    history_review: bool = False, recent_days: int = 30,
 ) -> list[Candidate]:
+    if min(return_days, implant_days, review_days, hygiene_days, ortho_days, regular_days, recent_days) < 1:
+        raise ValueError("Интервалы должны быть положительными")
     candidates = []
     for patient, history in groups.items():
+        history = sorted((v for v in history if v.day <= as_of), key=lambda v: (v.day, v.id))
         signals = []
         visits = documented(history)
         if not visits:
@@ -115,6 +130,11 @@ def contact_queue(
         if match and elapsed >= review_days:
             signals.append(Signal(REVIEW, review_days, last, match[1], elapsed,
                 "Сверьте план и статус лечения в клинической системе. Уточните, нужна ли связь с пациентом."))
+        earlier = latest_match(visits[:-1], TEMPORARY)
+        if history_review and not match and earlier and (as_of - earlier[0].day).days >= review_days:
+            signals.append(Signal(HISTORY_REVIEW, review_days, earlier[0], earlier[1],
+                (as_of - earlier[0].day).days,
+                "Сверьте завершённость более раннего этапа по зубу и плану лечения. Более поздний визит мог быть по другой причине."))
         implant = latest_match(visits, INSTALL)
         removal = latest_match(visits, REMOVAL)
         if implant:
@@ -122,11 +142,21 @@ def contact_queue(
             since = (as_of - visit.day).days
             last_visit_since = (as_of - history[-1].day).days
             still_valid = removal is None or (removal[0].day, removal[0].id) < (visit.day, visit.id)
-            if still_valid and since >= implant_days and last_visit_since >= 30:
+            if still_valid and since >= implant_days and last_visit_since >= recent_days:
                 signals.append(Signal(IMPLANT, implant_days, visit, name, since,
                     "Здравствуйте! Это клиника «Ильфа». Хотим предложить плановый контрольный визит. "
                     "Если вам удобно, подберём время."))
-        if len(history) == 1 and elapsed >= return_days:
+        last_card_elapsed = (as_of - history[-1].day).days
+        for pattern, rule, threshold in ((ORTHO_PATTERN, ORTHO, ortho_days),
+                                         (HYGIENE_PATTERN, HYGIENE, hygiene_days)):
+            found = latest_match(visits, pattern)
+            if found and (as_of - found[0].day).days >= threshold and last_card_elapsed >= recent_days:
+                signals.append(Signal(rule, threshold, found[0], found[1], (as_of - found[0].day).days,
+                    "Здравствуйте! Это клиника «Ильфа». Предлагаем согласовать повторный визит. Подобрать удобное время?"))
+        if len({v.day for v in visits}) >= 3 and last_card_elapsed >= regular_days:
+            signals.append(Signal(REGULAR, regular_days, last, None, last_card_elapsed,
+                "Здравствуйте! Это клиника «Ильфа». Если вы планируете новый визит, поможем подобрать удобное время. Связаться с вами для записи?"))
+        if len(history) == 1 and elapsed >= return_days and last_card_elapsed >= recent_days:
             signals.append(Signal(RETURN, return_days, last, last.documented_services[0], elapsed,
                 "Здравствуйте! Это клиника «Ильфа». Вы были у нас на приёме. "
                 "Если хотите записаться на повторный визит, мы поможем подобрать удобное время."))

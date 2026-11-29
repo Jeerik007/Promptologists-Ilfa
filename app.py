@@ -1,5 +1,8 @@
 from collections import Counter
 from datetime import timedelta
+import hashlib
+from pathlib import Path
+import tomllib
 
 import duckdb
 import pandas as pd
@@ -10,8 +13,12 @@ from ilfa.demo import DEMO_DATE, demo_visits
 from ilfa.rules import (
     CALIBRATION_WINDOW, DEFAULT_IMPLANT_DAYS, DEFAULT_REVIEW_DAYS, IMPLANT, RETURN, REVIEW, RULES,
     calibration, contact_queue, group_visits,
+    HYGIENE, ORTHO, REGULAR, INTERNAL_RULES,
 )
 from ilfa.storage import DB_PATH, read_visits
+from ilfa.generation import GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context, generate_draft
+from ilfa.workflow import STATUSES, blocked_reason, load_state, patient_ref, save_draft, save_patient
+from ilfa.views_economics import economy_view
 
 
 st.set_page_config(page_title="Ильфа · Возврат пациентов", page_icon="✚", layout="wide")
@@ -43,17 +50,52 @@ def money(value):
     return float(value) if value is not None else None
 
 
-def queue_view(queue, groups, aliases, return_days):
+def configured_gigachat_client():
+    fields=("credentials","access_token","scope","model","base_url","auth_url","ca_bundle")
+    local_config=Path(__file__).resolve().parent/".streamlit"/"secrets.toml"
+    try:
+        if local_config.is_file():
+            section=tomllib.loads(local_config.read_text(encoding="utf-8-sig")).get("gigachat",{})
+        else:
+            try:
+                section=st.secrets.get("gigachat",{})
+            except (FileNotFoundError,KeyError):
+                section={}
+        options={field:section[field] for field in fields if section.get(field)}
+        if any(not isinstance(value,str) for value in options.values()):
+            raise ValueError("Settings must be strings")
+    except (OSError,ValueError,AttributeError,TypeError) as exc:
+        raise GenerationError("Не удалось прочитать настройки [gigachat] в secrets.toml. Проверьте формат TOML") from exc
+    signature=hashlib.sha256(("tls-v2:"+repr(sorted(options.items()))).encode()).hexdigest()
+    if st.session_state.get("gigachat_client_signature") != signature:
+        st.session_state.gigachat_client=GigaChatClient(**options)
+        st.session_state.gigachat_client_signature=signature
+    return st.session_state.gigachat_client
+
+
+def queue_view(queue, groups, aliases, return_days, as_of, workflow_path, cooldown_days=30):
     if not queue:
         st.info("При текущих порогах очередь пуста. Можно изменить дату отбора или пороги.")
         return
 
     st.markdown("#### Очередь администратора")
+    try:
+        state = load_state(workflow_path)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    blocked = {c.patient: blocked_reason(state["patients"].get(patient_ref(c.patient),{}),as_of,cooldown_days)
+               for c in queue if c.action.rule not in INTERNAL_RULES}
+    count_blocked = sum(bool(v) for v in blocked.values())
+    st.caption(f"Исключены из контактов по статусу или паузе: {count_blocked}")
+    show_blocked = st.checkbox("Показать исключённых пациентов",value=False)
+    if not show_blocked:
+        queue = [c for c in queue if not blocked.get(c.patient)]
+    if not queue:
+        st.info("Все кандидаты исключены по статусу. Включите показ исключённых для сверки.")
+        return
     counts = Counter(c.action.rule for c in queue)
-    st.caption(
-        f"{len(queue)} пациентов в очереди · {counts[REVIEW]} на проверку · "
-        f"{counts[IMPLANT]} на контроль после имплантации · {counts[RETURN]} после одного визита"
-    )
+    st.caption(f"{len(queue)} групп пациентов · " + " · ".join(f"{r}: {counts[r]}" for r in RULES if counts[r]))
     filter_rule = st.selectbox("Причина контакта", ("Все причины", *RULES))
     filtered = [c for c in queue if filter_rule in {"Все причины", c.action.rule}]
     if not filtered:
@@ -92,13 +134,106 @@ def queue_view(queue, groups, aliases, return_days):
                         "Сумма, ₽": money(row.amount),
                     } for row in visit.services]), hide_index=True, width="stretch")
     with draft.container(border=True):
-        review = signal.rule == REVIEW
+        review = signal.rule in INTERNAL_RULES
         st.subheader("Проверка сотрудником" if review else "Черновик сообщения")
         st.caption("Сначала проверьте план лечения в системе клиники." if review else
                    "Проверьте уместность контакта и отредактируйте текст перед использованием.")
-        st.text_area("Заметка для сотрудника" if review else "Текст сообщения", value=signal.message,
-                     height=170, key=f"draft-{signal.rule}-{signal.visit.id}")
-    st.caption(f"Порог возврата в настройках: {return_days} дн. Порядок действий: проверка, контроль, возврат.")
+        if review:
+            st.info("Это внутренняя задача. Генерация сообщений доступна для приглашений: выберите, например, «Вернуть после одного визита» в причине контакта.")
+        editor_key=f"draft-{workflow_path.stem}-{signal.rule}-{signal.visit.id}"
+        if not review:
+            record=state["patients"].get(patient_ref(patient),{})
+            status=st.selectbox("Статус контакта",STATUSES,
+                index=STATUSES.index(record.get("status")) if record.get("status") in STATUSES else 0,
+                key=f"status-{workflow_path.stem}-{patient_ref(patient)}")
+            if st.button("Сохранить статус",key=f"save-status-{signal.visit.id}"):
+                try:
+                    save_patient(patient,status,path=workflow_path)
+                    st.rerun()
+                except (ValueError,OSError) as exc:
+                    st.error(f"Статус не сохранён: {exc}")
+            reason=blocked.get(patient,"")
+            if reason:
+                st.warning("Контакт исключён: "+reason)
+            channel=st.selectbox("Канал",tuple(LIMITS),key=f"channel-{signal.visit.id}")
+            tone=st.selectbox("Стиль",TONES,key=f"tone-{signal.visit.id}")
+            verified=st.checkbox("Проверены возможность контакта, отсутствие будущей записи, актуальность плана и получатель (пациент или представитель)",
+                                 key=f"verified-{workflow_path.stem}-{as_of}-{signal.rule}-{signal.visit.id}-{signal.threshold}")
+            allowed=verified and not reason and record.get("status")=="Можно связаться"
+            if not allowed:
+                st.caption("Для генерации сохраните статус «Можно связаться» и подтвердите сверку.")
+            with st.expander("Какие данные получит ИИ"):
+                st.json(build_context(candidate,channel,tone))
+                st.caption("Фамилия, имя, номера карточек, суммы, даты, врачи, комментарии и исходные названия услуг не передаются.")
+            client=None
+            try:
+                client=configured_gigachat_client()
+                if client.configured:
+                    st.caption(f"GigaChat: ключ найден · модель {client.model}")
+                else:
+                    st.warning("Ключ GigaChat не найден. При генерации будет использован шаблон.")
+            except GenerationError as exc:
+                st.error(str(exc))
+            if st.button("Проверить подключение GigaChat",disabled=client is None or not client.configured,
+                         key=f"check-gigachat-{signal.visit.id}"):
+                try:
+                    with st.spinner("Проверяю авторизацию и доступные модели…"):
+                        connection=client.check_connection()
+                    if connection["model_available"]:
+                        st.success("Подключение работает. Авторизация пройдена, выбранная модель доступна.")
+                    else:
+                        st.warning("Авторизация пройдена, но выбранная модель не найдена. Доступны: "+", ".join(connection["models"]))
+                except GenerationError as exc:
+                    st.error(str(exc))
+            if st.button("Сгенерировать через GigaChat",disabled=not allowed or client is None,key=f"generate-{signal.visit.id}"):
+                try:
+                    with st.spinner("Готовлю черновик…"):
+                        generated=generate_draft(candidate,channel,tone,client,verified=allowed)
+                    st.session_state[editor_key]=generated.text
+                    st.session_state[editor_key+"-meta"]={"provider":generated.provider,"model":generated.model,
+                        "reason":generated.fallback_reason,"channel":channel,"original":generated.text}
+                except GenerationError as exc:
+                    st.error(str(exc))
+            meta=st.session_state.get(editor_key+"-meta",{})
+            if meta.get("reason"):
+                st.info(meta["reason"]+". Показан резервный шаблон.")
+            elif meta:
+                st.caption("Источник: "+meta.get("provider","")+" · "+meta.get("model",""))
+        st.session_state.setdefault(editor_key,signal.message)
+        text=st.text_area("Заметка для сотрудника" if review else "Текст сообщения",
+                          height=170, key=editor_key)
+        if not review:
+            st.caption(f"{len(text)} из {LIMITS[channel]} символов. Проверка текста сотрудником обязательна.")
+            if st.button("Сохранить редакцию черновика",disabled=not allowed or len(text)>LIMITS[channel],
+                         key=f"save-draft-{signal.visit.id}"):
+                try:
+                    provider=meta.get("provider","Шаблон / редакция")
+                    if meta and text != meta.get("original"):
+                        provider += " + редакция сотрудника"
+                    save_draft(patient,signal.rule,text,provider,
+                               meta.get("model",""),channel,PROMPT_VERSION,path=workflow_path)
+                    state=load_state(workflow_path)
+                    st.success("Редакция сохранена. Отправку выполните в системе клиники.")
+                except (ValueError,OSError) as exc:
+                    st.error(f"Черновик не сохранён: {exc}")
+            with st.expander("История редакций"):
+                saved=[d for d in state["drafts"] if d.get("patient_ref")==patient_ref(patient)]
+                if saved:
+                    st.dataframe(pd.DataFrame([{k:d.get(k) for k in ("saved_at","rule","text","provider","model","channel")}
+                                               for d in reversed(saved[-20:])]),hide_index=True,width="stretch")
+                else:
+                    st.caption("Сохранённых редакций пока нет.")
+            with st.expander("Зафиксировать состоявшийся контакт"):
+                contact_day=st.date_input("Фактическая дата контакта",value=as_of,max_value=as_of,key=f"contact-day-{signal.visit.id}")
+                contacted=st.checkbox("Контакт действительно состоялся в системе клиники",key=f"contacted-{signal.visit.id}")
+                if st.button("Записать контакт и включить паузу",disabled=not contacted or not allowed,key=f"log-contact-{signal.visit.id}"):
+                    try:
+                        save_patient(patient,"Можно связаться",contact_day,path=workflow_path)
+                        st.rerun()
+                    except (ValueError,OSError) as exc:
+                        st.error(f"Контакт не сохранён: {exc}")
+    st.caption(f"Порог возврата: {return_days} дн. Сначала внутренние проверки, затем контроль и приглашения. "
+               "Пороги гигиены и ортодонтии — настройки отбора, которые согласует клиника.")
 
 
 def analytics_view(visits, groups, aliases, metrics, observation_end, gaps, eligible, calibrated,
@@ -180,9 +315,9 @@ def pilot_view(queue, groups, aliases, metrics, as_of):
     st.caption("При включении сотрудник сверяет актуальные записи и возможность контакта в системе клиники. "
                "Сначала зафиксируйте состав групп. Контроль получает обычное обслуживание. "
                "Визиты сверяйте с клинической системой после закрытия окна.")
-    filter_rule = st.selectbox("Сегмент для пилота", ("Оба контактных сценария", RETURN, IMPLANT))
-    candidates = [c for c in queue if c.action.rule != REVIEW and
-                  filter_rule in {"Оба контактных сценария", c.action.rule}]
+    filter_rule = st.selectbox("Сегмент для пилота", ("Все контактные сценарии", *[r for r in RULES if r not in INTERNAL_RULES]))
+    candidates = [c for c in queue if c.action.rule not in INTERNAL_RULES and
+                  filter_rule in {"Все контактные сценарии", c.action.rule}]
     excluded = st.multiselect("Исключить после сверки", [c.patient for c in candidates],
                               format_func=aliases.__getitem__)
     assigned = assign_pilot([c for c in candidates if c.patient not in excluded])
@@ -270,24 +405,44 @@ with st.sidebar:
     implant_days = st.number_input("Срок после установки имплантата, дн.", 1, 730, DEFAULT_IMPLANT_DAYS)
     st.caption("Срок согласует клиника. Начальная настройка взята из кейса.")
     review_days = st.number_input("Срок до сверки этапа лечения, дн.", 1, 730, DEFAULT_REVIEW_DAYS)
+    with st.expander("Новые сценарии и частота контактов"):
+        hygiene_days=st.number_input("После гигиены, дн.",1,730,180)
+        ortho_days=st.number_input("После плановой ортодонтической коррекции, дн.",1,730,60)
+        regular_days=st.number_input("Перерыв постоянного пациента, дн.",1,730,180)
+        recent_days=st.number_input("Пауза после последней карточки, дн.",1,365,30)
+        cooldown_days=st.number_input("Пауза после контакта, дн.",1,365,30)
+        history_review=st.checkbox("Проверять более ранние этапы лечения",value=True)
+        st.caption("Ранний этап требует ручной сверки по зубу и плану. Последующий визит не доказывает завершение.")
     with st.expander("Постоянные пациенты"):
         regular_min = st.number_input("Минимум дней с услугами", 2, 100, 3)
         high_threshold = st.number_input("Минимум расходов пациента, ₽", min_value=0, value=50_000, step=5_000)
     st.divider()
     st.caption("Импорт новых .xls выполняется локально через команду из README.")
 
-queue = contact_queue(groups, as_of, return_days, implant_days, review_days)
+queue = contact_queue(groups, as_of, return_days, implant_days, review_days,
+    hygiene_days=hygiene_days,ortho_days=ortho_days,regular_days=regular_days,
+    history_review=history_review,recent_days=recent_days)
 metrics = analyze(visits, groups, observation_end, queue, regular_min, high_threshold)
 st.caption(f"{'Учебные карточки' if demo else 'Выгрузка клиники'} · отбор на {day_label(as_of)} · "
            f"данные до {day_label(observation_end)}")
 if demo and not has_database:
     st.caption("Для анализа выгрузки клиники загрузите исходный Excel по инструкции в README.")
+if as_of > observation_end:
+    st.warning("Дата отбора позже конца выгрузки. Последующие визиты и записи неизвестны; перед контактом нужна актуальная сверка.")
+workflow_path=DB_PATH.parent/("workflow-demo.json" if demo else "workflow.json")
+try:
+    workflow_state=load_state(workflow_path)
+    pilot_queue=[c for c in queue if not blocked_reason(workflow_state["patients"].get(patient_ref(c.patient),{}),as_of,cooldown_days)]
+except ValueError:
+    pilot_queue=[]
 
-page = st.segmented_control("Раздел", ("Очередь", "Аналитика", "Пилот"), default="Очередь", label_visibility="collapsed")
+page = st.segmented_control("Раздел", ("Очередь", "Экономика", "Аналитика", "Пилот"), default="Очередь", label_visibility="collapsed")
 if page == "Аналитика":
     analytics_view(visits, groups, aliases, metrics, observation_end, gaps, eligible, calibrated,
                    regular_min, high_threshold)
 elif page == "Пилот":
-    pilot_view(queue, groups, aliases, metrics, as_of)
+    pilot_view(pilot_queue, groups, aliases, metrics, as_of)
+elif page == "Экономика":
+    economy_view(visits,aliases,observation_end,DB_PATH.parent/("costs-demo.json" if demo else "costs.json"))
 else:
-    queue_view(queue, groups, aliases, return_days)
+    queue_view(queue, groups, aliases, return_days, as_of,workflow_path,cooldown_days)

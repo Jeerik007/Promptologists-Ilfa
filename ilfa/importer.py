@@ -4,11 +4,9 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-import xlrd
 from openpyxl import load_workbook
 
 from ilfa.model import Service, Visit
-from ilfa.storage import DB_PATH, import_visits
 
 
 VISIT_FILENAME = re.compile(r"Визит\s*№\s*(\d+)\.xls", re.IGNORECASE)
@@ -57,11 +55,22 @@ def amount(value) -> Decimal | None:
         raise ValueError("Некорректная сумма услуги") from exc
 
 
-def service_line(name, total) -> Service | None:
+def service_line(name, total, quantity=None) -> Service | None:
     label = clean(name)
     total = amount(total)
     if label or total is not None:
-        return Service(label or None, total)
+        units = None
+        if clean(quantity):
+            try:
+                units = Decimal(clean(quantity).replace(" ", "").replace(",", "."))
+                if not units.is_finite() or units <= 0:
+                    raise ValueError("Количество услуги должно быть конечным и положительным")
+                units = units.quantize(Decimal("0.0001"))
+                if units <= 0:
+                    raise ValueError("Количество услуги слишком мало")
+            except InvalidOperation as exc:
+                raise ValueError("Некорректное количество услуги") from exc
+        return Service(label or None, total, units)
     return None
 
 
@@ -76,6 +85,7 @@ def read_xlsx(path: Path) -> list[Visit]:
         if missing := set(fields).difference(columns):
             raise ValueError(f"Отсутствуют поля: {', '.join(sorted(missing))}")
         indexes = [columns.index(field) for field in fields]
+        quantity_index = columns.index("Количество") if "Количество" in columns else None
         for row_number, row in enumerate(rows, start=2):
             if not any(clean(cell) for cell in row):
                 continue
@@ -85,7 +95,7 @@ def read_xlsx(path: Path) -> list[Visit]:
                 visit = visits.setdefault(ident, Visit(ident, day, patient))
                 if (visit.day, visit.patient) != (day, patient):
                     raise ValueError(f"Конфликт данных для визита № {ident}")
-                if line := service_line(name, total):
+                if line := service_line(name, total, row[quantity_index] if quantity_index is not None else None):
                     visit.services.append(line)
             except (ValueError, InvalidOperation) as exc:
                 raise ValueError(f"{path.name}, строка {row_number}: {exc}") from exc
@@ -95,6 +105,7 @@ def read_xlsx(path: Path) -> list[Visit]:
 
 
 def read_xls(path: Path) -> Visit:
+    import xlrd
     with xlrd.open_workbook(path, on_demand=True) as workbook:
         sheet = workbook.sheet_by_index(0)
         metadata = {}
@@ -113,6 +124,7 @@ def read_xls(path: Path) -> Visit:
         if "сумма" not in columns:
             raise ValueError("В таблице услуг отсутствует колонка «Сумма»")
         total_index = columns.index("сумма")
+        quantity_index = columns.index("количество") if "количество" in columns else None
         fields = {"№", "дата визита", "фамилия", "имя"}
         if missing := fields.difference(metadata):
             raise ValueError(f"Не заполнена карточка: {', '.join(sorted(missing))}")
@@ -130,12 +142,14 @@ def read_xls(path: Path) -> Visit:
             name = sheet.cell_value(i, 0)
             if clean(name).casefold().rstrip(":") in {"итого", "всего", "итого к оплате"}:
                 continue
-            if line := service_line(name, sheet.cell_value(i, total_index)):
+            if line := service_line(name, sheet.cell_value(i, total_index),
+                                    sheet.cell_value(i, quantity_index) if quantity_index is not None else None):
                 visit.services.append(line)
         return visit
 
 
 def read_xls_batch(paths: list[Path]) -> list[Visit]:
+    import xlrd
     files = sorted({child for path in paths for child in (
         list(path.rglob("*.xls")) if path.is_dir() else [path]
     )})
@@ -153,6 +167,7 @@ def read_xls_batch(paths: list[Path]) -> list[Visit]:
 
 
 def main():
+    from ilfa.storage import DB_PATH, import_visits
     parser = argparse.ArgumentParser(description="Импорт карточек визитов в DuckDB")
     parser.add_argument("--db", type=Path, default=DB_PATH)
     source = parser.add_mutually_exclusive_group(required=True)
