@@ -9,7 +9,7 @@ import streamlit as st
 from ilfa.generation import (
     GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
     fallback_text, generate_draft, generate_review, patient_name, personalize_message,
-    validate_personalized_message, review_context,
+    validate_personalized_message, review_context, review_fallback,
 )
 from ilfa.rules import INTERNAL_RULES, RULES
 from ilfa.ui_format import day_label, money
@@ -176,12 +176,15 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             except GenerationError as exc:
                 st.error(str(exc))
                 review_client, has_review_ai = None, False
-            if st.button("Подготовить заметку с GigaChat", disabled=not has_review_ai, key=f"review-ai-{ref}-{signal.visit.id}"):
+            ai_column, template_column = st.columns(2)
+            if ai_column.button("Подготовить заметку с GigaChat", disabled=not has_review_ai, key=f"review-ai-{ref}-{signal.visit.id}"):
                 with st.spinner("Готовлю заметку…"):
                     generated = generate_review(candidate, review_client)
                 st.session_state[review_key] = generated.text
                 if generated.fallback_reason:
                     st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
+            if template_column.button("Подставить шаблон заметки", key=f"review-template-{ref}-{signal.visit.id}"):
+                st.session_state[review_key] = review_fallback(candidate)
             if not has_review_ai:
                 st.caption("Для заметки GigaChat настройте ключ подключения.")
             with st.form(f"review-{ref}-{signal.visit.id}"):
