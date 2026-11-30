@@ -9,7 +9,7 @@ import streamlit as st
 from ilfa.generation import (
     GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
     fallback_text, generate_draft, generate_review, patient_name, personalize_message,
-    validate_personalized_message,
+    validate_personalized_message, review_context,
 )
 from ilfa.rules import INTERNAL_RULES, RULES
 from ilfa.ui_format import day_label, money
@@ -156,23 +156,33 @@ def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blo
                 st.caption("Записей пока нет.")
 
     with actions.container(key="work_panel"):
+        contact_view(candidate, state, records[patient], blocks.get(patient, ""), as_of, workflow_path, cooldown_days)
+
+
+def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldown_days):
+    patient, signal = candidate.patient, candidate.action
+    ref = patient_ref(patient)
+    key = f"{workflow_path.stem}-{ref}-{signal.visit.id}-{signal.rule}"
+    review = signal.rule in INTERNAL_RULES
+    status_tab, message_tab, result_tab = st.tabs(("Статус и сверка", "Черновик", "Результат контакта"))
+    with status_tab:
         if review:
             st.subheader("Сверка этапа")
             st.caption(signal.message)
             review_key = f"review-note-{ref}-{signal.visit.id}"
             try:
-                client = configured_gigachat_client()
-                has_ai = client.configured
+                review_client = configured_gigachat_client()
+                has_review_ai = review_client.configured
             except GenerationError as exc:
                 st.error(str(exc))
-                client, has_ai = None, False
-            if st.button("Подготовить заметку с GigaChat", disabled=not has_ai, key=f"review-ai-{ref}-{signal.visit.id}"):
+                review_client, has_review_ai = None, False
+            if st.button("Подготовить заметку с GigaChat", disabled=not has_review_ai, key=f"review-ai-{ref}-{signal.visit.id}"):
                 with st.spinner("Готовлю заметку…"):
-                    generated = generate_review(candidate, client)
+                    generated = generate_review(candidate, review_client)
                 st.session_state[review_key] = generated.text
                 if generated.fallback_reason:
                     st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
-            if not has_ai:
+            if not has_review_ai:
                 st.caption("Для заметки GigaChat настройте ключ подключения.")
             with st.form(f"review-{ref}-{signal.visit.id}"):
                 outcome = st.selectbox("Результат сверки", ("Этап требует сверки", "Этап завершён", "Приглашение уместно"))
@@ -184,16 +194,6 @@ def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blo
                         st.rerun()
                     except (ValueError, OSError) as exc:
                         st.error(str(exc))
-        else:
-            contact_view(candidate, state, records[patient], blocks.get(patient, ""), as_of, workflow_path, cooldown_days)
-
-
-def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldown_days):
-    patient, signal = candidate.patient, candidate.action
-    ref = patient_ref(patient)
-    key = f"{workflow_path.stem}-{ref}-{signal.visit.id}-{signal.rule}"
-    status_tab, message_tab, result_tab = st.tabs(("Статус и сверка", "Черновик", "Результат контакта"))
-    with status_tab:
         current = record.get("status", STATUSES[0])
         st.subheader("Можно ли связаться?")
         if reason:
@@ -208,16 +208,18 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                 st.error(str(exc))
         verified = st.checkbox("Сверены возможность контакта, будущая запись, план и получатель",
                                key=f"verified-{key}-{as_of}-{signal.threshold}")
-    allowed = verified and not reason and current == "Можно связаться"
+    allowed = verified and not review and not reason and current == "Можно связаться"
 
     with message_tab:
         st.subheader("Черновик сообщения")
-        if not allowed:
+        if review:
+            st.caption("Сначала завершите сверку этапа на первой вкладке.")
+        elif not allowed:
             st.caption("Сохраните статус «Можно связаться» и подтвердите сверку на первой вкладке.")
         channel_col, tone_col = st.columns(2)
         channel = channel_col.selectbox("Канал", tuple(LIMITS), key=f"draft-channel-{key}")
         tone = tone_col.selectbox("Стиль", TONES, key=f"draft-tone-{key}")
-        context = build_context(candidate, channel, tone)
+        context = review_context(candidate) if review else build_context(candidate, channel, tone)
         name = patient_name(signal.visit)
         client = None
         try:
@@ -238,17 +240,19 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                     st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
             except GenerationError as exc:
                 st.error(str(exc))
-        try:
-            template_text = personalize_message(fallback_text(context), name, context)
-        except GenerationError:
-            template_text = fallback_text(context)
-            st.warning("Имя и фамилия не помещаются в шаблон. Отредактируйте сообщение с учётом лимита канала.")
+        template_text = ""
+        if not review:
+            try:
+                template_text = personalize_message(fallback_text(context), name, context)
+            except GenerationError:
+                template_text = fallback_text(context)
+                st.warning("Имя и фамилия не помещаются в шаблон. Отредактируйте сообщение с учётом лимита канала.")
         if template.button("Подставить шаблон", disabled=not allowed, key=f"template-{key}"):
             text = template_text
             st.session_state[editor] = text
             st.session_state[editor + "-source"] = ("Шаблон", "", text)
         st.session_state.setdefault(editor, template_text)
-        text = st.text_area("Текст сообщения", key=editor, height=125)
+        text = st.text_area("Текст сообщения", key=editor, height=125, disabled=review)
         st.caption(f"{len(text)} / {LIMITS[channel]} символов")
         provider, model, original = st.session_state.get(editor + "-source", ("Шаблон", "", template_text))
         st.caption(f"Источник · {provider}" + (f" · {model}" if model else ""))
@@ -286,7 +290,9 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
 
     with result_tab:
         st.subheader("Зафиксировать результат")
-        if not allowed:
+        if review:
+            st.caption("Сначала завершите сверку этапа на первой вкладке.")
+        elif not allowed:
             st.caption("Для записи результата подтвердите сверку на первой вкладке.")
         with st.form(f"result-{key}"):
             day_col, channel_col = st.columns(2)
