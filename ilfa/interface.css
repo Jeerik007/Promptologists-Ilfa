@@ -4,7 +4,8 @@
 }
 [data-testid="stHeader"] { background: transparent; }
 [data-testid="stSidebar"] { border-right: 1px solid #222a38; }
-[data-testid="stSidebarUserContent"] { padding-top: 2.55rem; }
+[data-testid="stSidebarHeader"] { position: absolute; top: 0; right: 20px; z-index: 1; }
+[data-testid="stSidebarUserContent"] { padding-top: 1rem; }
 [data-testid="stSidebar"] .stRadio [role="radiogroup"] { gap: .24rem; }
 .st-key-ilfa_nav [role="radiogroup"] label {
     width: 100%;
@@ -20,6 +21,7 @@
     align-items: center;
     gap: .85rem;
     padding-bottom: 1.4rem;
+    padding-right: 3rem;
 }
 .ilfa-mark {
     display: grid;

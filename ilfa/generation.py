@@ -17,9 +17,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
-from ilfa.rules import INTERNAL_RULES, IMPLANT, ORTHO, RETURN
+from ilfa.rules import INTERNAL_RULES, IMPLANT, ORTHO, RETURN, HYGIENE, REGULAR
 
-PROMPT_VERSION = "ilfa-neutral-v2"
+PROMPT_VERSION = "ilfa-neutral-v3"
 LIMITS = {"Мессенджер": 450, "SMS": 160}
 TONES = ("Нейтральный", "Тёплый", "Краткий")
 FORBIDDEN = re.compile(
@@ -55,6 +55,10 @@ def build_context(candidate, channel="Мессенджер", tone="Нейтра�
         purpose = "предложить согласовать контрольный визит"
     if rule == ORTHO:
         purpose = "предложить уточнить удобное время планового визита после сверки плана"
+    if rule == HYGIENE:
+        purpose = "предложить согласовать повторный профилактический визит"
+    if rule == REGULAR:
+        purpose = "предложить пациенту согласовать повторный визит после перерыва"
     return {"clinic":"Ильфа", "purpose":purpose,
             "relationship":"после первого обращения" if rule == RETURN else "пациент обращался ранее",
             "channel":channel,"tone":tone,"max_chars":LIMITS[channel]}
@@ -88,6 +92,54 @@ def validate_message(text, context):
         raise GenerationError("В тексте есть запрещённые сведения или обещания")
     if not re.search(r"\bильфа\b", text, re.I) or not re.search(r"визит|при[её]м|запис",text,re.I):
         raise GenerationError("Не указаны клиника или цель сообщения")
+    return text
+
+
+def patient_name(visit):
+    parts = visit.patient.split()
+    if len(parts) < 2:
+        return ""
+    return " ".join(part.title() for part in parts)
+
+
+def personalize_message(text, name, context):
+    text = validate_message(text, context)
+    if name:
+        greeting = f"Здравствуйте, {name}! "
+        if re.match(r"^(Здравствуйте|Добрый день)\b", text, re.I):
+            text = re.sub(r"^(Здравствуйте|Добрый день)[!,.]?\s*", lambda _: greeting, text, count=1, flags=re.I)
+        else:
+            text = greeting + text
+    if len(text) > context["max_chars"]:
+        raise GenerationError("Сообщение с именем и фамилией превышает ограничение канала")
+    return text
+
+
+def validate_personalized_message(text, name, context):
+    if name and text.startswith(f"Здравствуйте, {name}! "):
+        prefix = f"Здравствуйте, {name}! "
+        if len(text) > context["max_chars"]:
+            raise GenerationError("Текст превышает ограничение канала")
+        return prefix + validate_message(text[len(prefix):], context)
+    return validate_message(text, context)
+
+
+def review_context(candidate):
+    if candidate.action.rule not in INTERNAL_RULES:
+        raise GenerationError("Это правило не относится к внутренней проверке")
+    return {"task": "internal_review", "rule": candidate.action.rule, "max_chars": 500}
+
+
+def review_fallback(candidate):
+    return candidate.action.message
+
+
+def validate_review(text):
+    if not isinstance(text, str) or not text.strip() or len(text.strip()) > 500:
+        raise GenerationError("Заметка должна содержать до 500 символов")
+    text = " ".join(text.split())
+    if re.search(r"\d|https?://|www\.|@|срочн|гарант|диагноз|назнач|обязательно|необходимо\s+леч", text, re.I):
+        raise GenerationError("Заметка содержит неподтверждённые сведения")
     return text
 
 
@@ -193,6 +245,14 @@ class GigaChatClient:
             "Не добавляй объяснений, подписи сотрудника или вариантов сообщения. Учитывай max_chars. "
             "Не более одного вопроса. Верни только JSON с единственным строковым полем text."
         )
+        if context.get("task") == "internal_review":
+            system = (
+                "Напиши короткую внутреннюю заметку администратору стоматологической клиники. "
+                "Предложи сверить план и статус этапа в системе клиники и уточнить уместность связи. "
+                "Не делай медицинских выводов и не утверждай, что лечение завершено или контакт нужен. "
+                "Не добавляй имена, даты, номера, диагнозы и названия услуг. "
+                "Верни JSON с единственным строковым полем text, до 500 символов."
+            )
         payload = {"model":self.model,"temperature":0.2,"max_tokens":350,
             "messages":[{"role":"system","content":system},
                         {"role":"user","content":json.dumps(context,ensure_ascii=False)}],
@@ -219,7 +279,9 @@ class GigaChatClient:
             result = json.loads(choice["message"]["content"])
             if not isinstance(result,dict) or set(result) != {"text"}:
                 raise GenerationError("Ответ не соответствует схеме")
-            return validate_message(result["text"],context)
+            if not isinstance(result["text"], str):
+                raise GenerationError("Ответ не соответствует схеме")
+            return result["text"]
         except (KeyError,IndexError,TypeError,ValueError,AttributeError) as exc:
             raise GenerationError("Ответ GigaChat не соответствует ожидаемому формату") from exc
 
@@ -242,3 +304,14 @@ def generate_draft(candidate, channel="Мессенджер", tone="Нейтра
         return Draft(text, "GigaChat", client.model)
     except GenerationError as exc:
         return Draft(fallback_text(context),"Шаблон","",str(exc))
+
+
+def generate_review(candidate, client=None):
+    context = review_context(candidate)
+    try:
+        client = client or GigaChatClient()
+        if not client.configured:
+            raise GenerationError("Ключ GigaChat не настроен")
+        return Draft(validate_review(client.generate(context)), "GigaChat", client.model)
+    except GenerationError as exc:
+        return Draft(review_fallback(candidate), "Шаблон", "", str(exc))

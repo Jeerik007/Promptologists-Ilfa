@@ -8,7 +8,8 @@ import streamlit as st
 
 from ilfa.generation import (
     GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
-    fallback_text, generate_draft, validate_message,
+    fallback_text, generate_draft, generate_review, patient_name, personalize_message,
+    validate_personalized_message,
 )
 from ilfa.rules import INTERNAL_RULES, RULES
 from ilfa.ui_format import day_label, money
@@ -158,9 +159,24 @@ def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blo
         if review:
             st.subheader("Сверка этапа")
             st.caption(signal.message)
+            review_key = f"review-note-{ref}-{signal.visit.id}"
+            try:
+                client = configured_gigachat_client()
+                has_ai = client.configured
+            except GenerationError as exc:
+                st.error(str(exc))
+                client, has_ai = None, False
+            if st.button("Подготовить заметку с GigaChat", disabled=not has_ai, key=f"review-ai-{ref}-{signal.visit.id}"):
+                with st.spinner("Готовлю заметку…"):
+                    generated = generate_review(candidate, client)
+                st.session_state[review_key] = generated.text
+                if generated.fallback_reason:
+                    st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
+            if not has_ai:
+                st.caption("Для заметки GigaChat настройте ключ подключения.")
             with st.form(f"review-{ref}-{signal.visit.id}"):
                 outcome = st.selectbox("Результат сверки", ("Этап требует сверки", "Этап завершён", "Приглашение уместно"))
-                note = st.text_area("Заметка для сотрудника", max_chars=500, height=78)
+                note = st.text_area("Заметка для сотрудника", max_chars=500, height=78, key=review_key)
                 if st.form_submit_button("Завершить сверку", type="primary"):
                     try:
                         confirm_review(patient, signal.visit.id, outcome, note, as_of, path=workflow_path)
@@ -202,6 +218,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
         channel = channel_col.selectbox("Канал", tuple(LIMITS), key=f"draft-channel-{key}")
         tone = tone_col.selectbox("Стиль", TONES, key=f"draft-tone-{key}")
         context = build_context(candidate, channel, tone)
+        name = patient_name(signal.visit)
         client = None
         try:
             client = configured_gigachat_client()
@@ -213,22 +230,31 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
         if ai.button("Создать с GigaChat", type="primary", disabled=not allowed or not has_ai, key=f"ai-{key}"):
             with st.spinner("Готовлю черновик…"):
                 generated = generate_draft(candidate, channel, tone, client, verified=allowed)
-            st.session_state[editor] = generated.text
-            st.session_state[editor + "-source"] = (generated.provider, generated.model, generated.text)
-            if generated.fallback_reason:
-                st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
+            try:
+                text = personalize_message(generated.text, name, context)
+                st.session_state[editor] = text
+                st.session_state[editor + "-source"] = (generated.provider, generated.model, text)
+                if generated.fallback_reason:
+                    st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
+            except GenerationError as exc:
+                st.error(str(exc))
+        try:
+            template_text = personalize_message(fallback_text(context), name, context)
+        except GenerationError:
+            template_text = fallback_text(context)
+            st.warning("Имя и фамилия не помещаются в шаблон. Отредактируйте сообщение с учётом лимита канала.")
         if template.button("Подставить шаблон", disabled=not allowed, key=f"template-{key}"):
-            text = fallback_text(context)
+            text = template_text
             st.session_state[editor] = text
             st.session_state[editor + "-source"] = ("Шаблон", "", text)
-        st.session_state.setdefault(editor, fallback_text(context))
+        st.session_state.setdefault(editor, template_text)
         text = st.text_area("Текст сообщения", key=editor, height=125)
         st.caption(f"{len(text)} / {LIMITS[channel]} символов")
-        provider, model, original = st.session_state.get(editor + "-source", ("Шаблон", "", fallback_text(context)))
+        provider, model, original = st.session_state.get(editor + "-source", ("Шаблон", "", template_text))
         st.caption(f"Источник · {provider}" + (f" · {model}" if model else ""))
         if st.button("Сохранить редакцию", disabled=not allowed or len(text) > LIMITS[channel], key=f"save-draft-{key}"):
             try:
-                checked_text = validate_message(text, context)
+                checked_text = validate_personalized_message(text, name, context)
                 if text != original:
                     provider += " + редакция сотрудника"
                 save_draft(patient, signal.rule, checked_text, provider, model, channel, PROMPT_VERSION, path=workflow_path)

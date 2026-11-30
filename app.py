@@ -18,6 +18,7 @@ from ilfa.ui_format import day_label, money, number, rub
 from ilfa.views_economics import economy_view
 from ilfa.views_pilot import pilot_view
 from ilfa.views_queue import queue_view
+from ilfa.generation import patient_name
 from ilfa.workflow import blocked_reason, contact_record, load_state, patient_ref
 
 
@@ -134,7 +135,8 @@ groups = group_visits(visits)
 observation_end = min(as_of, DEMO_DATE if demo else last_day)
 calibrated, gaps, eligible = calibration(groups, observation_end)
 all_groups = group_visits(all_visits)
-aliases = {key: f"Пациент {min(visit.id for visit in history):06d}" for key, history in all_groups.items()}
+aliases = {key: patient_name(history[-1]) or f"Пациент {min(visit.id for visit in history):06d}"
+           for key, history in all_groups.items()}
 with st.sidebar:
     return_days = st.number_input("Срок после единственного визита, дн.", 1, 730, calibrated,
                                   key=f"return-{source}-{calibrated}")
