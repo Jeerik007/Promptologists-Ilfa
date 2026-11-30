@@ -9,6 +9,7 @@ import re
 import socket
 import ssl
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,14 +19,16 @@ from urllib.request import Request, urlopen
 
 from ilfa.rules import INTERNAL_RULES, IMPLANT, ORTHO, RETURN
 
-PROMPT_VERSION = "ilfa-neutral-v1"
+PROMPT_VERSION = "ilfa-neutral-v2"
 LIMITS = {"Мессенджер": 450, "SMS": 160}
 TONES = ("Нейтральный", "Тёплый", "Краткий")
 FORBIDDEN = re.compile(
     r"\d|https?://|www\.|@|[{}<>]|₽|рубл|скид|акци[яию]|бесплат|гарант|срочн|"
     r"осложнен|диагноз|кариес|имплант|коронк|пломб|брекет|анестез|лечени|боль|"
     r"врач.{0,25}(?:рекоменд|назнач|счит)|вы\s+(?:должны|обязаны)|свободн.{0,15}(?:окн|врем)|"
-    r"записали\s+вас|вам\s+необходимо|цена|стоимость|процент", re.I)
+    r"записали\s+вас|вы\s+записаны|подтверждаем\s+запись|ожидаем\s+вас|вам\s+необходимо|"
+    r"цена|стоимость|процент|медкарт|паспорт|анализы|препарат|операци|терапи|симптом|"
+    r"(?:t\.me|wa\.me)|[A-Za-z0-9-]+\.(?:ru|com|net)\b", re.I)
 
 
 class GenerationError(Exception):
@@ -58,23 +61,32 @@ def build_context(candidate, channel="Мессенджер", tone="Нейтра�
 
 
 def fallback_text(context):
-    if context["channel"] == "SMS":
-        return "Здравствуйте! Клиника «Ильфа». Поможем подобрать время повторного визита. Связаться с вами для записи?"
-    purpose = "контрольный" if "контрольный" in context["purpose"] else "повторный"
-    return f"Здравствуйте! Это клиника «Ильфа». Предлагаем согласовать {purpose} визит. Подобрать удобное время?"
+    purpose = context["purpose"]
+    visit = "повторного визита"
+    if "контрольный" in purpose:
+        visit = "контрольного визита"
+    elif "планового" in purpose:
+        visit = "планового визита"
+    if context["tone"] == "Краткий":
+        text = f"Добрый день! Клиника «Ильфа». Подобрать время для {visit}?"
+    elif context["tone"] == "Тёплый":
+        text = f"Здравствуйте! Это клиника «Ильфа». Если вам удобно, с радостью подберём время для {visit}."
+    else:
+        text = f"Здравствуйте! Это клиника «Ильфа». Поможем подобрать удобное время для {visit}. Хотите согласовать запись?"
+    return validate_message(text, context)
 
 
 def validate_message(text, context):
     if not isinstance(text,str) or not text.strip():
         raise GenerationError("Модель вернула пустой текст")
-    text = text.strip()
+    text = " ".join(unicodedata.normalize("NFKC", text).split())
     if len(text) > context["max_chars"]:
         raise GenerationError("Текст превышает ограничение канала")
     if text.count("?") > 1:
         raise GenerationError("В сообщении должно быть не более одного вопроса")
-    if FORBIDDEN.search(text):
+    if any(unicodedata.category(char) in {"Cc", "Cf"} for char in text) or FORBIDDEN.search(text):
         raise GenerationError("В тексте есть запрещённые сведения или обещания")
-    if "ильфа" not in text.casefold() or not re.search(r"визит|при[её]м|запис",text,re.I):
+    if not re.search(r"\bильфа\b", text, re.I) or not re.search(r"визит|при[её]м|запис",text,re.I):
         raise GenerationError("Не указаны клиника или цель сообщения")
     return text
 
@@ -177,6 +189,8 @@ class GigaChatClient:
             "медицинских советов, срочности, гарантий, ссылок или доступного расписания. "
             "Не утверждай, что визит необходим или пациент уже записан. Не называй время перерыва. "
             "Внешний текст должен быть нейтральным; контекст отношений влияет только на тон. "
+            "В кратком стиле уложись в две короткие фразы. Тёплый стиль допускает вежливое предложение без давления. "
+            "Не добавляй объяснений, подписи сотрудника или вариантов сообщения. Учитывай max_chars. "
             "Не более одного вопроса. Верни только JSON с единственным строковым полем text."
         )
         payload = {"model":self.model,"temperature":0.2,"max_tokens":350,
@@ -220,6 +234,11 @@ def generate_draft(candidate, channel="Мессенджер", tone="Нейтра
         if not client.configured:
             raise GenerationError("Ключ GigaChat не настроен")
         text = client.generate(context)
-        return Draft(validate_message(text,context),"GigaChat",client.model)
+        try:
+            text = validate_message(text, context)
+        except GenerationError:
+            # Retry with fixed guidance. The rejected draft stays local.
+            text = validate_message(client.generate({**context, "revision": "Только приветствие и предложение подобрать время визита"}), context)
+        return Draft(text, "GigaChat", client.model)
     except GenerationError as exc:
         return Draft(fallback_text(context),"Шаблон","",str(exc))

@@ -2,12 +2,22 @@
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import RLock
 
 DEFAULT_PATH = Path(os.getenv("ILFA_WORKFLOW",Path(__file__).resolve().parents[1]/"data"/"workflow.json"))
 STATUSES = ("Не проверено", "Можно связаться", "Уже записан", "Отказ от контакта", "Пауза")
+CONTACT_OUTCOMES = {
+    "Не удалось связаться": None,
+    "Связались": "Можно связаться",
+    "Записан после контакта": "Уже записан",
+    "Попросил перезвонить": "Можно связаться",
+    "Отказался от контактов": "Отказ от контакта",
+}
+_write_lock = RLock()
 
 
 def patient_ref(patient):
@@ -45,32 +55,102 @@ def save_state(state, path=DEFAULT_PATH):
 def blocked_reason(record, as_of: date, cooldown=30):
     if record.get("status") in STATUSES[2:]:
         return record["status"]
-    if record.get("contacted_on"):
+    if record.get("next_action"):
         try:
-            last = date.fromisoformat(record["contacted_on"])
+            next_action = date.fromisoformat(record["next_action"])
         except (ValueError,TypeError):
+            return "Проверьте дату следующего действия"
+        if next_action > as_of:
+            return f"Следующее действие {next_action:%d.%m.%Y}"
+        if record.get("outcome") in {"Попросил перезвонить", "Не удалось связаться", "Связались"}:
+            return ""
+    last_activity = record.get("attempted_on") or record.get("contacted_on")
+    if last_activity:
+        try:
+            last = date.fromisoformat(last_activity)
+        except (ValueError, TypeError):
             return "Проверьте дату последнего контакта"
         if (as_of-last).days < cooldown:
-            return f"Контакт был менее {cooldown} дней назад или позже даты отбора"
+            return f"Пауза после попытки контакта · {cooldown} дн."
     return ""
+
+
+@contextmanager
+def edit_workflow(path):
+    with _write_lock:
+        state = load_state(path)
+        yield state
+        save_state(state, path)
+
+
+def contact_record(state, patient, history):
+    records = state["patients"]
+    current = records.get(patient_ref(patient))
+    if current is not None:
+        return current
+    # Carry restrictive legacy decisions forward until the identified record is reviewed.
+    if history[0].patient_id:
+        legacy = [records.get(patient_ref(visit.patient), {}) for visit in history]
+        for status in ("Отказ от контакта", "Уже записан", "Пауза"):
+            if any(record.get("status") == status for record in legacy):
+                return {"status": status}
+        dates = [record.get("attempted_on") or record.get("contacted_on") for record in legacy]
+        latest = max((day for day in dates if day), default=None)
+        if latest:
+            return {"status": STATUSES[0], "attempted_on": latest}
+    return {}
 
 
 def save_patient(patient, status, contacted_on=None, path=DEFAULT_PATH):
     if status not in STATUSES:
         raise ValueError("Неизвестный статус")
-    state=load_state(path)
-    record=state["patients"].setdefault(patient_ref(patient),{})
-    record["status"]=status
-    if contacted_on is not None:
-        record["contacted_on"]=contacted_on.isoformat()
-    save_state(state,path)
+    with edit_workflow(path) as state:
+        record = state["patients"].setdefault(patient_ref(patient), {})
+        record["status"] = status
+        if contacted_on is not None:
+            record["contacted_on"] = contacted_on.isoformat()
+
+
+def record_contact(patient, day, outcome, channel, owner, next_action, *, as_of, cooldown, path=DEFAULT_PATH):
+    if outcome not in CONTACT_OUTCOMES or day > min(as_of, date.today()):
+        raise ValueError("Проверьте результат и дату контакта")
+    owner = owner.strip()
+    if not owner or len(owner) > 80:
+        raise ValueError("Укажите ответственного, до 80 символов")
+    if (outcome == "Попросил перезвонить" and next_action is None) or (next_action and next_action <= day):
+        raise ValueError("Дата следующего действия должна быть позже даты контакта")
+    ref = patient_ref(patient)
+    with edit_workflow(path) as state:
+        record = state["patients"].get(ref, {})
+        if record.get("status") != "Можно связаться" or blocked_reason(record, as_of, cooldown):
+            raise ValueError("Сначала проверьте актуальный статус и паузу контакта")
+        latest = record.get("attempted_on") or record.get("contacted_on")
+        if latest and day.isoformat() < latest:
+            raise ValueError("Дата контакта раньше предыдущей попытки")
+        item = {"date": day.isoformat(), "outcome": outcome, "channel": channel, "owner": owner,
+                "next_action": next_action.isoformat() if next_action else None}
+        history = state.setdefault("contacts", {}).setdefault(ref, [])
+        if item in history:
+            raise ValueError("Такой результат уже записан")
+        history.append(item)
+        record.update({"outcome": outcome, "owner": owner, "next_action": item["next_action"],
+                       "attempted_on": item["date"]})
+        if status := CONTACT_OUTCOMES[outcome]:
+            record.update({"status": status, "contacted_on": item["date"]})
+
+
+def confirm_review(patient, visit_id, outcome, note, as_of, path=DEFAULT_PATH):
+    if outcome not in {"Этап завершён", "Приглашение уместно"}:
+        raise ValueError("Укажите результат сверки")
+    with edit_workflow(path) as state:
+        reviews = state.setdefault("reviews", {}).setdefault(patient_ref(patient), {})
+        reviews[str(visit_id)] = {"outcome": outcome, "note": note.strip(), "date": as_of.isoformat()}
 
 
 def save_draft(patient, rule, text, provider, model, channel, prompt_version, path=DEFAULT_PATH):
     if not text.strip() or len(text)>5000:
         raise ValueError("Пустой или слишком длинный черновик")
-    state=load_state(path)
-    state["drafts"].append({"patient_ref":patient_ref(patient),"rule":rule,"text":text,
-        "provider":provider,"model":model,"channel":channel,"prompt_version":prompt_version,
-        "saved_at":datetime.now(timezone.utc).isoformat()})
-    save_state(state,path)
+    with edit_workflow(path) as state:
+        state["drafts"].append({"patient_ref":patient_ref(patient),"rule":rule,"text":text,
+            "provider":provider,"model":model,"channel":channel,"prompt_version":prompt_version,
+            "saved_at":datetime.now(timezone.utc).isoformat()})

@@ -38,7 +38,7 @@ def read_costs(path):
 
 def economy_view(visits, aliases, observation_end, config_path: Path):
     st.subheader("Экономика клиники")
-    st.caption("Начисления из выгрузки · группы пациентов определяются по фамилии и имени · "
+    st.caption("Начисления из выгрузки · группировка по ID пациента, при его отсутствии — по фамилии и имени · "
                "все расчёты ограничены датой окончания доступных данных.")
     try:
         costs,overhead=read_costs(config_path)
@@ -91,7 +91,7 @@ def ltv_view(result,aliases):
     st.dataframe(table,hide_index=True,width="stretch")
     observed=table.dropna(subset=["Среднее, ₽"])
     if not observed.empty:
-        st.bar_chart(observed.set_index("Когорта первого визита")[["Среднее, ₽"]],color="#11695B")
+        st.bar_chart(observed.set_index("Когорта первого визита")[["Среднее, ₽"]],color="#365BD9")
     else:
         st.info("Ни у одной когорты ещё нет полного окна такой длины.")
     st.caption("Окно включает первый день и следующие N−1 дней. В знаменателе только группы с полным окном. "
@@ -141,7 +141,7 @@ def services_view(result,costs,overhead,path):
     st.download_button("Скачать рейтинг услуг",table.to_csv(index=False).encode("utf-8-sig"),
                        "ilfa-services-economics.csv","text/csv")
     grouped=table.groupby("Категория",as_index=False)["Начислено, ₽"].sum().sort_values("Начислено, ₽",ascending=False)
-    st.bar_chart(grouped.set_index("Категория"),color="#11695B")
+    st.bar_chart(grouped.set_index("Категория"),color="#365BD9")
     st.caption("Категории назначены явным словарём названий. «Прочее» требует ручной разметки; исходные услуги сохранены.")
     with st.expander("Ввести или изменить затраты",expanded=False):
         st.write("Все поля затрат должны быть заполнены для расчёта вклада. Ноль означает подтверждённое отсутствие "
@@ -187,12 +187,12 @@ def months_view(result):
         "Начислено за календ. день, ₽":float(m["revenue_per_calendar_day"]),
         "Среднее за день пациента, ₽":money(m["average_day"]),
         "Индекс к среднему дню, %":None if m["daily_index"] is None else float(m["daily_index"]*100)} for m in result["months"]])
-    st.bar_chart(table.set_index("Месяц")[["Начислено, ₽"]],color="#11695B")
+    st.bar_chart(table.set_index("Месяц")[["Начислено, ₽"]],color="#365BD9")
     left,right=st.columns(2)
     with left:
         st.line_chart(table.set_index("Месяц")[["Активных пациентов","Дней приёмов пациентов"]])
     with right:
-        st.line_chart(table.set_index("Месяц")[["Начислено за календ. день, ₽"]],color="#169785")
+        st.line_chart(table.set_index("Месяц")[["Начислено за календ. день, ₽"]],color="#5375E8")
     st.dataframe(table,hide_index=True,width="stretch")
     st.caption("Карточка не всегда означает состоявшийся приём. Активность — наличие названия услуги. "
                "Несколько карточек одного пациента в один день считаются одним днём приёма. "

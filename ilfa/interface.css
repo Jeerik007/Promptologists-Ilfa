@@ -1,0 +1,102 @@
+[data-testid="stMainBlockContainer"] {
+    max-width: 1360px;
+    padding: 4.25rem clamp(1.15rem, 4vw, 4rem) 4rem;
+}
+[data-testid="stHeader"] { background: transparent; }
+[data-testid="stSidebar"] { border-right: 1px solid #222a38; }
+[data-testid="stSidebarUserContent"] { padding-top: 2.55rem; }
+[data-testid="stSidebar"] .stRadio [role="radiogroup"] { gap: .24rem; }
+.st-key-ilfa_nav [role="radiogroup"] label {
+    width: 100%;
+    border-radius: 9px;
+    padding: .57rem .75rem;
+    margin: 0;
+}
+.st-key-ilfa_nav [role="radiogroup"] label:has(input:checked) { background: #23365e; }
+.st-key-ilfa_nav [role="radiogroup"] label:hover { background: #1e2d48; }
+.st-key-ilfa_nav [role="radiogroup"] label p { font-size: .94rem; font-weight: 600; }
+.ilfa-wordmark {
+    display: flex;
+    align-items: center;
+    gap: .85rem;
+    padding-bottom: 1.4rem;
+}
+.ilfa-mark {
+    display: grid;
+    place-items: center;
+    width: 41px;
+    height: 41px;
+    border-radius: 12px;
+    background: #355ef0;
+    color: #fff;
+    font-size: 1.45rem;
+    line-height: 1;
+}
+.ilfa-wordmark strong { display: block; color: #fff; font-size: 1.65rem; line-height: 1.05; letter-spacing: -.065em; }
+.ilfa-wordmark small { color: #bbc8e2; font-size: .72rem; }
+.ilfa-hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 1.5rem;
+    padding: clamp(1.5rem, 3.1vw, 2.65rem);
+    min-height: 188px;
+    overflow: hidden;
+    border-radius: 20px;
+    color: #fff;
+    background:
+        repeating-radial-gradient(ellipse 210px 155px at 90% -22%, transparent 0 29px, #b4c5ff29 30px 31px, transparent 32px 53px),
+        linear-gradient(105deg, #152a81, #2449c4 70%, #365ce6);
+}
+.ilfa-hero h1 {
+    margin: .22rem 0 .52rem;
+    font-size: clamp(2.25rem, 5vw, 4.1rem);
+    font-weight: 600;
+    line-height: 1.02;
+    letter-spacing: -.064em;
+    color: #fff;
+}
+.ilfa-hero p { color: #edf2ff; margin: 0; font-size: .95rem; }
+.ilfa-hero-meta {
+    min-width: 140px;
+    font-size: .75rem;
+    color: #e4ebff;
+    text-align: right;
+}
+.ilfa-hero-meta strong { display: block; font-size: .96rem; color: #fff; letter-spacing: -.015em; }
+.ilfa-overline { display: block; color: #e6ecff; font-size: .75rem; font-weight: 650; }
+[data-testid="stMain"] h2, [data-testid="stMain"] h3 { letter-spacing: -.035em; line-height: 1.13; }
+[data-testid="stMain"] h3 { font-weight: 650; }
+[data-testid="stMain"] [data-testid="stVerticalBlockBorderWrapper"],
+[data-testid="stMain"] .stVerticalBlock:has(> [data-testid="stVerticalBlock"]):not([data-testid="stVerticalBlock"]) {
+    border-color: #dfe5f0;
+    border-radius: 16px;
+}
+[data-testid="stMain"] [data-testid="stVerticalBlock"][class*="st-key-"] {
+    scroll-margin-top: 3.75rem;
+}
+.st-key-queue_panel, .st-key-patient_panel, .st-key-work_panel {
+    padding: 1.1rem;
+    background: #fff;
+    border: 1px solid #dfe5f0;
+    border-radius: 16px;
+}
+[data-testid="stMain"] [data-testid="stMetric"] {
+    box-sizing: border-box;
+    padding: .85rem 1.05rem;
+    border: 1px solid #dce4f1;
+    border-radius: 13px;
+    background: #fff;
+}
+[data-testid="stMetricLabel"] p { color: #4a5671; }
+[data-testid="stMetricValue"] > div { font-size: clamp(1.4rem, 2.35vw, 2.2rem); color: #172346; font-weight: 620; }
+[data-testid="stMain"] [role="tablist"] { border-bottom: 1px solid #dce4f1; }
+[data-testid="stMain"] [role="tab"] { padding: .55rem .75rem; font-weight: 600; }
+[data-testid="stButton"] button, [data-testid="stDownloadButton"] button { border-radius: 9px; font-weight: 600; }
+[data-testid="stMain"] [data-testid="stDataFrame"] { border-radius: 8px; overflow: hidden; }
+@media (max-width: 760px) {
+    [data-testid="stMainBlockContainer"] { padding-top: 3.7rem; }
+    .ilfa-hero { grid-template-columns: 1fr; gap: 1.1rem; }
+    .ilfa-hero-meta { text-align: left; }
+    [data-testid="stMain"] [role="tablist"] { overflow-x: auto; }
+}

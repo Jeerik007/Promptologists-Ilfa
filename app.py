@@ -1,239 +1,28 @@
-from collections import Counter
 from datetime import timedelta
-import hashlib
+from html import escape
 from pathlib import Path
-import tomllib
 
 import duckdb
 import pandas as pd
 import streamlit as st
 
-from ilfa.analysis import PILOT_SEED, PILOT_WINDOW, RETURN_WINDOW, analyze, assign_pilot, project_effect
+from ilfa.analysis import analyze
 from ilfa.demo import DEMO_DATE, demo_visits
+from ilfa.pilot import active_members
 from ilfa.rules import (
-    CALIBRATION_WINDOW, DEFAULT_IMPLANT_DAYS, DEFAULT_REVIEW_DAYS, IMPLANT, RETURN, REVIEW, RULES,
+    CALIBRATION_WINDOW, DEFAULT_IMPLANT_DAYS, DEFAULT_REVIEW_DAYS, INTERNAL_RULES, RULES,
     calibration, contact_queue, group_visits,
-    HYGIENE, ORTHO, REGULAR, INTERNAL_RULES,
 )
 from ilfa.storage import DB_PATH, read_visits
-from ilfa.generation import GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context, generate_draft
-from ilfa.workflow import STATUSES, blocked_reason, load_state, patient_ref, save_draft, save_patient
+from ilfa.ui_format import day_label, money, number, rub
 from ilfa.views_economics import economy_view
+from ilfa.views_pilot import pilot_view
+from ilfa.views_queue import queue_view
+from ilfa.workflow import blocked_reason, contact_record, load_state, patient_ref
 
 
 st.set_page_config(page_title="Ильфа · Возврат пациентов", page_icon="✚", layout="wide")
-
-st.markdown("""
-<style>
-[data-testid="stMainBlockContainer"] { max-width: 1240px; padding-top: 2.1rem; }
-[data-testid="stVerticalBlockBorderWrapper"] { border-color: #d6e7e2; }
-[data-testid="stMetricLabel"] p { color: #365c5a; }
-[data-testid="stSidebar"] { border-right: 1px solid #e0ebe8; }
-.ilfa-brand { color: #11695b; font-size: .9rem; font-weight: 700; letter-spacing: .12em; }
-</style>
-""", unsafe_allow_html=True)
-
-
-def day_label(value):
-    return value.strftime("%d.%m.%Y")
-
-
-def number(value, precision=0):
-    return f"{value:,.{precision}f}".replace(",", " ").replace(".", ",")
-
-
-def rub(value):
-    return "Нет данных" if value is None else f"{number(value)} ₽"
-
-
-def money(value):
-    return float(value) if value is not None else None
-
-
-def configured_gigachat_client():
-    fields=("credentials","access_token","scope","model","base_url","auth_url","ca_bundle")
-    local_config=Path(__file__).resolve().parent/".streamlit"/"secrets.toml"
-    try:
-        if local_config.is_file():
-            section=tomllib.loads(local_config.read_text(encoding="utf-8-sig")).get("gigachat",{})
-        else:
-            try:
-                section=st.secrets.get("gigachat",{})
-            except (FileNotFoundError,KeyError):
-                section={}
-        options={field:section[field] for field in fields if section.get(field)}
-        if any(not isinstance(value,str) for value in options.values()):
-            raise ValueError("Settings must be strings")
-    except (OSError,ValueError,AttributeError,TypeError) as exc:
-        raise GenerationError("Не удалось прочитать настройки [gigachat] в secrets.toml. Проверьте формат TOML") from exc
-    signature=hashlib.sha256(("tls-v2:"+repr(sorted(options.items()))).encode()).hexdigest()
-    if st.session_state.get("gigachat_client_signature") != signature:
-        st.session_state.gigachat_client=GigaChatClient(**options)
-        st.session_state.gigachat_client_signature=signature
-    return st.session_state.gigachat_client
-
-
-def queue_view(queue, groups, aliases, return_days, as_of, workflow_path, cooldown_days=30):
-    if not queue:
-        st.info("При текущих порогах очередь пуста. Можно изменить дату отбора или пороги.")
-        return
-
-    st.markdown("#### Очередь администратора")
-    try:
-        state = load_state(workflow_path)
-    except ValueError as exc:
-        st.error(str(exc))
-        return
-    blocked = {c.patient: blocked_reason(state["patients"].get(patient_ref(c.patient),{}),as_of,cooldown_days)
-               for c in queue if c.action.rule not in INTERNAL_RULES}
-    count_blocked = sum(bool(v) for v in blocked.values())
-    st.caption(f"Исключены из контактов по статусу или паузе: {count_blocked}")
-    show_blocked = st.checkbox("Показать исключённых пациентов",value=False)
-    if not show_blocked:
-        queue = [c for c in queue if not blocked.get(c.patient)]
-    if not queue:
-        st.info("Все кандидаты исключены по статусу. Включите показ исключённых для сверки.")
-        return
-    counts = Counter(c.action.rule for c in queue)
-    st.caption(f"{len(queue)} групп пациентов · " + " · ".join(f"{r}: {counts[r]}" for r in RULES if counts[r]))
-    filter_rule = st.selectbox("Причина контакта", ("Все причины", *RULES))
-    filtered = [c for c in queue if filter_rule in {"Все причины", c.action.rule}]
-    if not filtered:
-        st.info("По этому правилу пока нет пациентов.")
-        return
-
-    by_patient = {c.patient: c for c in filtered}
-    patient = st.selectbox(
-        "Пациент в очереди",
-        list(by_patient),
-        format_func=lambda key: f"{aliases[key]} · {by_patient[key].action.rule} · "
-        f"{by_patient[key].action.days} дн.",
-    )
-    candidate = by_patient[patient]
-    signal = candidate.action
-    details, draft = st.columns([1, 1], gap="large")
-    with details.container(border=True):
-        st.caption(aliases[patient])
-        st.subheader(signal.rule)
-        st.write(signal.reason)
-        st.markdown(f"**Карточка № {signal.visit.id} · {day_label(signal.visit.day)}**")
-        st.write(signal.service)
-        st.caption(candidate.priority_note)
-        if candidate.other:
-            st.caption("Другие основания: " + ", ".join(s.rule.lower() for s in candidate.other) + ".")
-        if signal.rule == IMPLANT:
-            st.caption("Правило также требует, чтобы с последней карточки прошло не менее 30 дней.")
-        with st.expander("Открыть историю визитов"):
-            for visit in reversed(groups[patient]):
-                st.markdown(f"**{day_label(visit.day)} · визит № {visit.id}**")
-                if not visit.documented_services:
-                    st.caption("Названия услуг отсутствуют")
-                if visit.services:
-                    st.dataframe(pd.DataFrame([{
-                        "Услуга": row.name or "Название отсутствует",
-                        "Сумма, ₽": money(row.amount),
-                    } for row in visit.services]), hide_index=True, width="stretch")
-    with draft.container(border=True):
-        review = signal.rule in INTERNAL_RULES
-        st.subheader("Проверка сотрудником" if review else "Черновик сообщения")
-        st.caption("Сначала проверьте план лечения в системе клиники." if review else
-                   "Проверьте уместность контакта и отредактируйте текст перед использованием.")
-        if review:
-            st.info("Это внутренняя задача. Генерация сообщений доступна для приглашений: выберите, например, «Вернуть после одного визита» в причине контакта.")
-        editor_key=f"draft-{workflow_path.stem}-{signal.rule}-{signal.visit.id}"
-        if not review:
-            record=state["patients"].get(patient_ref(patient),{})
-            status=st.selectbox("Статус контакта",STATUSES,
-                index=STATUSES.index(record.get("status")) if record.get("status") in STATUSES else 0,
-                key=f"status-{workflow_path.stem}-{patient_ref(patient)}")
-            if st.button("Сохранить статус",key=f"save-status-{signal.visit.id}"):
-                try:
-                    save_patient(patient,status,path=workflow_path)
-                    st.rerun()
-                except (ValueError,OSError) as exc:
-                    st.error(f"Статус не сохранён: {exc}")
-            reason=blocked.get(patient,"")
-            if reason:
-                st.warning("Контакт исключён: "+reason)
-            channel=st.selectbox("Канал",tuple(LIMITS),key=f"channel-{signal.visit.id}")
-            tone=st.selectbox("Стиль",TONES,key=f"tone-{signal.visit.id}")
-            verified=st.checkbox("Проверены возможность контакта, отсутствие будущей записи, актуальность плана и получатель (пациент или представитель)",
-                                 key=f"verified-{workflow_path.stem}-{as_of}-{signal.rule}-{signal.visit.id}-{signal.threshold}")
-            allowed=verified and not reason and record.get("status")=="Можно связаться"
-            if not allowed:
-                st.caption("Для генерации сохраните статус «Можно связаться» и подтвердите сверку.")
-            with st.expander("Какие данные получит ИИ"):
-                st.json(build_context(candidate,channel,tone))
-                st.caption("Фамилия, имя, номера карточек, суммы, даты, врачи, комментарии и исходные названия услуг не передаются.")
-            client=None
-            try:
-                client=configured_gigachat_client()
-                if client.configured:
-                    st.caption(f"GigaChat: ключ найден · модель {client.model}")
-                else:
-                    st.warning("Ключ GigaChat не найден. При генерации будет использован шаблон.")
-            except GenerationError as exc:
-                st.error(str(exc))
-            if st.button("Проверить подключение GigaChat",disabled=client is None or not client.configured,
-                         key=f"check-gigachat-{signal.visit.id}"):
-                try:
-                    with st.spinner("Проверяю авторизацию и доступные модели…"):
-                        connection=client.check_connection()
-                    if connection["model_available"]:
-                        st.success("Подключение работает. Авторизация пройдена, выбранная модель доступна.")
-                    else:
-                        st.warning("Авторизация пройдена, но выбранная модель не найдена. Доступны: "+", ".join(connection["models"]))
-                except GenerationError as exc:
-                    st.error(str(exc))
-            if st.button("Сгенерировать через GigaChat",disabled=not allowed or client is None,key=f"generate-{signal.visit.id}"):
-                try:
-                    with st.spinner("Готовлю черновик…"):
-                        generated=generate_draft(candidate,channel,tone,client,verified=allowed)
-                    st.session_state[editor_key]=generated.text
-                    st.session_state[editor_key+"-meta"]={"provider":generated.provider,"model":generated.model,
-                        "reason":generated.fallback_reason,"channel":channel,"original":generated.text}
-                except GenerationError as exc:
-                    st.error(str(exc))
-            meta=st.session_state.get(editor_key+"-meta",{})
-            if meta.get("reason"):
-                st.info(meta["reason"]+". Показан резервный шаблон.")
-            elif meta:
-                st.caption("Источник: "+meta.get("provider","")+" · "+meta.get("model",""))
-        st.session_state.setdefault(editor_key,signal.message)
-        text=st.text_area("Заметка для сотрудника" if review else "Текст сообщения",
-                          height=170, key=editor_key)
-        if not review:
-            st.caption(f"{len(text)} из {LIMITS[channel]} символов. Проверка текста сотрудником обязательна.")
-            if st.button("Сохранить редакцию черновика",disabled=not allowed or len(text)>LIMITS[channel],
-                         key=f"save-draft-{signal.visit.id}"):
-                try:
-                    provider=meta.get("provider","Шаблон / редакция")
-                    if meta and text != meta.get("original"):
-                        provider += " + редакция сотрудника"
-                    save_draft(patient,signal.rule,text,provider,
-                               meta.get("model",""),channel,PROMPT_VERSION,path=workflow_path)
-                    state=load_state(workflow_path)
-                    st.success("Редакция сохранена. Отправку выполните в системе клиники.")
-                except (ValueError,OSError) as exc:
-                    st.error(f"Черновик не сохранён: {exc}")
-            with st.expander("История редакций"):
-                saved=[d for d in state["drafts"] if d.get("patient_ref")==patient_ref(patient)]
-                if saved:
-                    st.dataframe(pd.DataFrame([{k:d.get(k) for k in ("saved_at","rule","text","provider","model","channel")}
-                                               for d in reversed(saved[-20:])]),hide_index=True,width="stretch")
-                else:
-                    st.caption("Сохранённых редакций пока нет.")
-            with st.expander("Зафиксировать состоявшийся контакт"):
-                contact_day=st.date_input("Фактическая дата контакта",value=as_of,max_value=as_of,key=f"contact-day-{signal.visit.id}")
-                contacted=st.checkbox("Контакт действительно состоялся в системе клиники",key=f"contacted-{signal.visit.id}")
-                if st.button("Записать контакт и включить паузу",disabled=not contacted or not allowed,key=f"log-contact-{signal.visit.id}"):
-                    try:
-                        save_patient(patient,"Можно связаться",contact_day,path=workflow_path)
-                        st.rerun()
-                    except (ValueError,OSError) as exc:
-                        st.error(f"Контакт не сохранён: {exc}")
-    st.caption(f"Порог возврата: {return_days} дн. Сначала внутренние проверки, затем контроль и приглашения. "
-               "Пороги гигиены и ортодонтии — настройки отбора, которые согласует клиника.")
+st.html(Path(__file__).resolve().parent / "ilfa" / "interface.css")
 
 
 def analytics_view(visits, groups, aliases, metrics, observation_end, gaps, eligible, calibrated,
@@ -262,10 +51,10 @@ def analytics_view(visits, groups, aliases, metrics, observation_end, gaps, elig
     left, right = st.columns(2, gap="large")
     with left:
         st.markdown("#### Месячная выручка")
-        st.bar_chart(monthly["Выручка, ₽"], color="#11695B")
+        st.bar_chart(monthly["Выручка, ₽"], color="#365BD9")
     with right:
         st.markdown("#### Месячная динамика визитов")
-        st.line_chart(monthly[["Все карточки", "Карточки с услугами"]], color=["#132E32", "#169785"])
+        st.line_chart(monthly[["Все карточки", "Карточки с услугами"]], color=["#19284E", "#5375E8"])
     with st.expander("Таблица месячных показателей"):
         st.dataframe(monthly, width="stretch")
     st.caption("Выручка — сумма поля «Сумма» по строкам. Для проверки повторяемости сезонности нужны дополнительные годы.")
@@ -302,77 +91,24 @@ def analytics_view(visits, groups, aliases, metrics, observation_end, gaps, elig
         histogram = pd.cut(gaps, bins, labels=[f"{a + 1}–{b}" for a, b in zip(bins, bins[1:])])
         bucket_counts = pd.Series(histogram).value_counts(sort=False).rename("Пациенты")
         bucket_counts.index = bucket_counts.index.astype(str)
-        st.bar_chart(bucket_counts, color="#169785", sort=False)
+        st.bar_chart(bucket_counts, color="#5375E8", sort=False)
         st.caption(f"Порог по данным · {calibrated} дн. Это начальная настройка для проверки в пилоте.")
     else:
         st.caption("Данных для оценки пока мало. В настройках используется стартовое значение 90 дней.")
 
 
-def pilot_view(queue, groups, aliases, metrics, as_of):
-    st.subheader("Пилот с контрольной группой")
-    st.write("Сравните долю пациентов с состоявшимся повторным визитом за 60 дней после распределения. "
-             "Считайте по исходным группам, даже если сотрудник не смог связаться с пациентом.")
-    st.caption("При включении сотрудник сверяет актуальные записи и возможность контакта в системе клиники. "
-               "Сначала зафиксируйте состав групп. Контроль получает обычное обслуживание. "
-               "Визиты сверяйте с клинической системой после закрытия окна.")
-    filter_rule = st.selectbox("Сегмент для пилота", ("Все контактные сценарии", *[r for r in RULES if r not in INTERNAL_RULES]))
-    candidates = [c for c in queue if c.action.rule not in INTERNAL_RULES and
-                  filter_rule in {"Все контактные сценарии", c.action.rule}]
-    excluded = st.multiselect("Исключить после сверки", [c.patient for c in candidates],
-                              format_func=aliases.__getitem__)
-    assigned = assign_pilot([c for c in candidates if c.patient not in excluded])
-    counts = Counter(assigned.values())
-    dates = (day_label(as_of), day_label(as_of + timedelta(days=PILOT_WINDOW)))
-    cols = st.columns(3)
-    cols[0].metric("В выборке пилота", len(assigned))
-    cols[1].metric("Группа контакта", counts["Контакт"])
-    cols[2].metric("Группа контроля", counts["Контроль"])
-    st.caption(f"Черновое распределение 1:1 по пациентам с фиксированным seed {PILOT_SEED}. "
-               f"Пример окна наблюдения · {dates[0]} — {dates[1]}.")
-    if len(assigned) >= 2:
-        table = pd.DataFrame([{
-            "Пациент": aliases[p], "Номер визита для сверки": groups[p][0].id,
-            "Группа": group, "Дата распределения": dates[0], "Наблюдать до": dates[1],
-        } for p, group in assigned.items()])
-        st.download_button("Скачать черновое распределение (CSV)", table.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"ilfa-pilot-{as_of}.csv", mime="text/csv")
-    else:
-        st.info("Для разделения на две группы нужно хотя бы два пациента. Размер пилота зависит от ожидаемого эффекта.")
-
-    st.markdown("#### Экономика трёх сценариев")
-    a, b, c = st.columns(3)
-    check_value = round(metrics["avg_check"]) if metrics["avg_check"] is not None else 0
-    average_check = a.number_input("Средний чек повторного визита, ₽", min_value=0, value=check_value, step=100)
-    margin = b.number_input("Маржа, %", min_value=0, max_value=100, value=45, step=5)
-    cost = c.number_input("Стоимость контакта на пациента, ₽", min_value=0, value=60, step=10)
-    st.caption(f"Чек по умолчанию · средняя сумма {metrics['known_checks']} карточек с услугами и известными "
-               "суммами после первого дня с услугой. Маржа, стоимость контакта и прирост конверсии — допущения.")
-    rows = []
-    for label, delta in [("Осторожный", 2), ("Базовый", 5), ("Сильный", 8)]:
-        extra_visits, revenue, spend, net = project_effect(
-            counts["Контакт"], average_check, margin / 100, cost, delta / 100
-        )
-        rows.append({
-            "Сценарий": label, "Прирост, п.п.": delta, "Доп. визиты": round(extra_visits, 1),
-            "Доп. выручка, ₽": round(revenue), "Расходы, ₽": round(spend), "Эффект после расходов, ₽": round(net),
-        })
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-    if average_check * margin:
-        threshold = 100 * cost / (average_check * margin / 100)
-        st.caption(f"Безубыточность по текущим допущениям · прирост {number(threshold, 2)} п.п.")
-    st.caption("Доп. выручка = прирост доли × группа контакта × чек. "
-               "Эффект = доп. выручка × маржа − стоимость контактов. "
-               "В пилоте измеряются прирост, чек повторных визитов и фактическая стоимость контакта. "
-               "Маржу клиника уточняет по своим затратам.")
-
-
-st.markdown('<div class="ilfa-brand">ИЛЬФА</div>', unsafe_allow_html=True)
-st.title("С кем связаться сегодня?")
-
 has_database = DB_PATH.is_file()
 data_options = ("Выгрузка клиники", "Демо") if has_database else ("Демо",)
 with st.sidebar:
-    st.header("Параметры отбора")
+    st.html("""
+<div class="ilfa-wordmark">
+    <span class="ilfa-mark" aria-hidden="true">✚</span>
+    <div><strong>Ильфа</strong><small>Рабочее место клиники</small></div>
+</div>
+""")
+    page = st.radio("Разделы", ("Очередь", "Экономика", "Аналитика", "Пилот"), key="ilfa_nav")
+    st.divider()
+    st.subheader("Данные и отбор")
     source = st.radio("Данные", data_options, horizontal=has_database)
 demo = source == "Демо"
 if demo:
@@ -397,7 +133,8 @@ visits = [v for v in all_visits if v.day <= as_of]
 groups = group_visits(visits)
 observation_end = min(as_of, DEMO_DATE if demo else last_day)
 calibrated, gaps, eligible = calibration(groups, observation_end)
-aliases = {key: f"Пациент {history[0].id:06d}" for key, history in group_visits(all_visits).items()}
+all_groups = group_visits(all_visits)
+aliases = {key: f"Пациент {min(visit.id for visit in history):06d}" for key, history in all_groups.items()}
 with st.sidebar:
     return_days = st.number_input("Срок после единственного визита, дн.", 1, 730, calibrated,
                                   key=f"return-{source}-{calibrated}")
@@ -405,7 +142,7 @@ with st.sidebar:
     implant_days = st.number_input("Срок после установки имплантата, дн.", 1, 730, DEFAULT_IMPLANT_DAYS)
     st.caption("Срок согласует клиника. Начальная настройка взята из кейса.")
     review_days = st.number_input("Срок до сверки этапа лечения, дн.", 1, 730, DEFAULT_REVIEW_DAYS)
-    with st.expander("Новые сценарии и частота контактов"):
+    with st.expander("Интервалы и частота контакта"):
         hygiene_days=st.number_input("После гигиены, дн.",1,730,180)
         ortho_days=st.number_input("После плановой ортодонтической коррекции, дн.",1,730,60)
         regular_days=st.number_input("Перерыв постоянного пациента, дн.",1,730,180)
@@ -417,32 +154,94 @@ with st.sidebar:
         regular_min = st.number_input("Минимум дней с услугами", 2, 100, 3)
         high_threshold = st.number_input("Минимум расходов пациента, ₽", min_value=0, value=50_000, step=5_000)
     st.divider()
-    st.caption("Импорт новых .xls выполняется локально через команду из README.")
+    if not demo:
+        identified = sum(visit.patient_id is not None for visit in all_visits)
+        st.caption(f"Карточек с ID пациента · {identified} из {len(all_visits)}")
+    st.caption("Выгрузку можно обновить локальным импортом из Excel.")
 
-queue = contact_queue(groups, as_of, return_days, implant_days, review_days,
-    hygiene_days=hygiene_days,ortho_days=ortho_days,regular_days=regular_days,
-    history_review=history_review,recent_days=recent_days)
-metrics = analyze(visits, groups, observation_end, queue, regular_min, high_threshold)
-st.caption(f"{'Учебные карточки' if demo else 'Выгрузка клиники'} · отбор на {day_label(as_of)} · "
-           f"данные до {day_label(observation_end)}")
-if demo and not has_database:
-    st.caption("Для анализа выгрузки клиники загрузите исходный Excel по инструкции в README.")
+PAGES = {
+    "Очередь": ("С кем связаться?", "Проверьте причину отбора и выберите следующее действие."),
+    "Экономика": ("Экономика клиники", "Выручка, удержание, затраты и сценарии безубыточности."),
+    "Аналитика": ("Аналитика визитов", "Динамика, возврат пациентов и данные для настройки правил."),
+    "Пилот": ("Пилот возврата", "Зафиксируйте группы и сравните состоявшиеся повторные визиты."),
+}
+title, description = PAGES[page]
+st.html(f"""
+<header class="ilfa-hero">
+    <div>
+        <span class="ilfa-overline">{'Демонстрация' if demo else 'Выгрузка клиники'}</span>
+        <h1>{escape(title)}</h1>
+        <p>{escape(description)}</p>
+    </div>
+    <div class="ilfa-hero-meta">
+        Отбор на <strong>{day_label(as_of)}</strong>
+        Данные до {day_label(observation_end)}
+    </div>
+</header>
+""")
+if feedback := st.session_state.pop("action_feedback", None):
+    st.toast(feedback)
 if as_of > observation_end:
-    st.warning("Дата отбора позже конца выгрузки. Последующие визиты и записи неизвестны; перед контактом нужна актуальная сверка.")
-workflow_path=DB_PATH.parent/("workflow-demo.json" if demo else "workflow.json")
-try:
-    workflow_state=load_state(workflow_path)
-    pilot_queue=[c for c in queue if not blocked_reason(workflow_state["patients"].get(patient_ref(c.patient),{}),as_of,cooldown_days)]
-except ValueError:
-    pilot_queue=[]
+    st.warning("Дата отбора позже конца выгрузки. Сверьте последующие визиты и записи перед контактом.")
 
-page = st.segmented_control("Раздел", ("Очередь", "Экономика", "Аналитика", "Пилот"), default="Очередь", label_visibility="collapsed")
+workflow_path = DB_PATH.parent / ("workflow-demo.json" if demo else "workflow.json")
+try:
+    state = load_state(workflow_path)
+except ValueError as exc:
+    if page in {"Очередь", "Пилот"}:
+        st.error(str(exc))
+        st.stop()
+    state = {"patients": {}, "drafts": []}
+
+records = {key: contact_record(state, key, history) for key, history in all_groups.items()}
+# An unidentified card with a matching name may belong to any of the known IDs.
+identified_names = {visit.patient for visit in all_visits if visit.patient_id}
+legacy_names = {visit.patient for visit in all_visits if not visit.patient_id}
+ambiguous_names = identified_names & legacy_names
+pilot_members, pilot_visits = active_members(state, as_of)
+pilot_memberships = {}
+for key, history in all_groups.items():
+    if direct_member := pilot_members.get(patient_ref(key)):
+        pilot_memberships[key] = direct_member["arm"]
+    else:
+        arms = {pilot_visits[visit.id]["arm"] for visit in history if visit.id in pilot_visits}
+        if arms:
+            pilot_memberships[key] = "Контроль" if "Контроль" in arms else "Контакт"
+callbacks = {
+    key for key, record in records.items()
+    if record.get("outcome") == "Попросил перезвонить" and record.get("next_action")
+    and record["next_action"] <= as_of.isoformat()
+}
+closed = {
+    key: {visit.id for visit in history if (review := state.get("reviews", {}).get(patient_ref(key), {}).get(str(visit.id)))
+          and review["date"] <= as_of.isoformat()}
+    for key, history in groups.items()
+}
+queue = contact_queue(groups, as_of, return_days, implant_days, review_days,
+    hygiene_days=hygiene_days, ortho_days=ortho_days, regular_days=regular_days,
+    history_review=history_review, recent_days=recent_days, regular_min=regular_min,
+    closed_reviews=closed, callbacks=callbacks)
+metrics = analyze(visits, groups, observation_end, queue, regular_min, high_threshold)
+
+blocks = {}
+for candidate in queue:
+    if candidate.action.rule in INTERNAL_RULES:
+        continue
+    key = candidate.patient
+    if any(visit.patient in ambiguous_names for visit in all_groups[key]):
+        blocks[key] = "Нужен ID на всех карточках с этим именем"
+    elif pilot_memberships.get(key) == "Контроль":
+        blocks[key] = "Контрольная группа пилота"
+    elif reason := blocked_reason(records[key], as_of, cooldown_days):
+        blocks[key] = reason
+
 if page == "Аналитика":
     analytics_view(visits, groups, aliases, metrics, observation_end, gaps, eligible, calibrated,
                    regular_min, high_threshold)
 elif page == "Пилот":
-    pilot_view(pilot_queue, groups, aliases, metrics, as_of)
+    pilot_queue = [c for c in queue if c.patient not in blocks and c.patient not in pilot_memberships]
+    pilot_view(pilot_queue, groups, aliases, metrics, as_of, state, workflow_path)
 elif page == "Экономика":
-    economy_view(visits,aliases,observation_end,DB_PATH.parent/("costs-demo.json" if demo else "costs.json"))
+    economy_view(visits, aliases, observation_end, DB_PATH.parent / ("costs-demo.json" if demo else "costs.json"))
 else:
-    queue_view(queue, groups, aliases, return_days, as_of,workflow_path,cooldown_days)
+    queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blocks, cooldown_days)

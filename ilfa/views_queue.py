@@ -1,0 +1,280 @@
+from datetime import date
+import hashlib
+from pathlib import Path
+import tomllib
+
+import pandas as pd
+import streamlit as st
+
+from ilfa.generation import (
+    GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
+    fallback_text, generate_draft, validate_message,
+)
+from ilfa.rules import INTERNAL_RULES, RULES
+from ilfa.ui_format import day_label, money
+from ilfa.workflow import (
+    CONTACT_OUTCOMES, STATUSES, confirm_review, load_state, patient_ref,
+    record_contact, save_draft, save_patient,
+)
+
+
+def configured_gigachat_client():
+    fields=("credentials","access_token","scope","model","base_url","auth_url","ca_bundle")
+    local_config=Path(__file__).resolve().parents[1]/".streamlit"/"secrets.toml"
+    try:
+        if local_config.is_file():
+            section=tomllib.loads(local_config.read_text(encoding="utf-8-sig")).get("gigachat",{})
+        else:
+            try:
+                section=st.secrets.get("gigachat",{})
+            except (FileNotFoundError,KeyError):
+                section={}
+        options={field:section[field] for field in fields if section.get(field)}
+        if any(not isinstance(value,str) for value in options.values()):
+            raise ValueError("Settings must be strings")
+    except (OSError,ValueError,AttributeError,TypeError) as exc:
+        raise GenerationError("Не удалось прочитать настройки [gigachat] в secrets.toml. Проверьте формат TOML") from exc
+    signature=hashlib.sha256(("tls-v2:"+repr(sorted(options.items()))).encode()).hexdigest()
+    if st.session_state.get("gigachat_client_signature") != signature:
+        st.session_state.gigachat_client=GigaChatClient(**options)
+        st.session_state.gigachat_client_signature=signature
+    return st.session_state.gigachat_client
+
+
+def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blocks, cooldown_days):
+    visible = [candidate for candidate in queue if not blocks.get(candidate.patient)]
+    reviews = sum(candidate.action.rule in INTERNAL_RULES for candidate in visible)
+    columns = st.columns(3, gap="small")
+    columns[0].metric("Внутренние проверки", reviews)
+    columns[1].metric("Кандидаты на контакт", len(visible) - reviews)
+    columns[2].metric("Вне активной очереди", len(queue) - len(visible))
+
+    with st.container(key="queue_panel"):
+        st.subheader("Очередь администратора")
+        search_col, rule_col, status_col = st.columns([1, 1.4, 1])
+        query = search_col.text_input("Поиск", placeholder="Пациент или № визита").strip().casefold()
+        rule = rule_col.selectbox("Причина отбора", ("Все причины", *RULES))
+        scope = status_col.selectbox("Показать", ("Активные", "Все", "Исключённые"))
+        filtered = [
+            candidate for candidate in queue
+            if (rule == "Все причины" or rule == candidate.action.rule)
+            and (scope == "Все" or bool(blocks.get(candidate.patient)) == (scope == "Исключённые"))
+            and (not query or query in aliases[candidate.patient].casefold()
+                 or any(query.removeprefix("№").strip() == str(visit.id) for visit in groups[candidate.patient]))
+        ]
+        if not filtered:
+            st.info("Очередь пуста для выбранных условий. Измените поиск или фильтры.")
+            return
+        patients = [candidate.patient for candidate in filtered]
+        if st.session_state.get("queue_patient") not in patients:
+            st.session_state.queue_patient = patients[0]
+        table_signature = hashlib.sha256(repr(patients).encode()).hexdigest()[:12]
+        table_key = f"queue-table-{table_signature}-{st.session_state.get('queue_revision', 0)}"
+
+        def select_patient():
+            rows = st.session_state[table_key].selection.rows
+            if rows:
+                st.session_state.queue_patient = patients[rows[0]]
+
+        rows = []
+        for candidate in filtered:
+            patient = candidate.patient
+            record = records[patient]
+            needs_review = candidate.action.rule in INTERNAL_RULES
+            blocked = blocks.get(patient)
+            is_callback = record.get("outcome") == "Попросил перезвонить" and not blocked
+            if needs_review:
+                next_step = "Сверить этап"
+            elif record.get("next_action") and (not blocked or blocked.startswith("Следующее действие")):
+                next_step = day_label(date.fromisoformat(record["next_action"]))
+            elif blocked:
+                next_step = "Сверить ограничение"
+            else:
+                next_step = "Сверить возможность контакта"
+            rows.append({
+                "Пациент": aliases[patient],
+                "Причина": candidate.action.rule,
+                "Приоритет": "Сверка" if needs_review else "Перезвонить" if is_callback else "Контакт",
+                "Статус": blocked or record.get("status", STATUSES[0]),
+                "Следующее действие": next_step,
+                "Просрочка, дн.": candidate.action.days - candidate.action.threshold,
+            })
+        st.dataframe(pd.DataFrame(rows), key=table_key, on_select=select_patient,
+                     selection_mode="single-row", hide_index=True, width="stretch",
+                     height=min(245, 38 + 35 * len(rows)),
+                     column_config={"Причина": st.column_config.TextColumn(width=280),
+                                    "Приоритет": st.column_config.TextColumn(width=105)})
+        position = patients.index(st.session_state.queue_patient)
+        info, before, after = st.columns([2, 1, 1], gap="small")
+        info.caption(f"Выбран {position + 1} из {len(patients)} · {aliases[patients[position]]}")
+
+        def move_patient(offset):
+            st.session_state.queue_patient = patients[position + offset]
+            st.session_state.queue_revision = st.session_state.get("queue_revision", 0) + 1
+
+        before.button("← Предыдущий", width="stretch", disabled=position == 0, on_click=move_patient, args=(-1,))
+        after.button("Следующий →", width="stretch", disabled=position == len(patients) - 1,
+                     on_click=move_patient, args=(1,))
+
+    candidate = filtered[position]
+    patient, signal = candidate.patient, candidate.action
+    ref = patient_ref(patient)
+    review = signal.rule in INTERNAL_RULES
+    details, actions = st.columns([1, 1.14], gap="medium")
+    with details.container(key="patient_panel"):
+        st.caption(aliases[patient])
+        st.subheader(signal.rule)
+        st.write(signal.reason)
+        st.markdown(f"**Визит № {signal.visit.id} · {day_label(signal.visit.day)}**")
+        if signal.service:
+            st.write(signal.service)
+        if candidate.other:
+            st.caption(candidate.priority_note)
+            st.caption("Другие основания · " + ", ".join(item.rule.lower() for item in candidate.other))
+        with st.expander("История визитов"):
+            for visit in reversed(groups[patient]):
+                st.markdown(f"**{day_label(visit.day)} · визит № {visit.id}**")
+                if not visit.documented_services:
+                    st.caption("Названия услуг отсутствуют")
+                if visit.services:
+                    st.dataframe(pd.DataFrame([{
+                        "Услуга": item.name or "Название отсутствует", "Сумма, ₽": money(item.amount),
+                    } for item in visit.services]), hide_index=True, width="stretch")
+        with st.expander("Журнал контактов и сверок"):
+            contacts = state.get("contacts", {}).get(ref, [])
+            for item in reversed(contacts):
+                st.write(f"**{item['outcome']}** · {item['date']} · {item['channel']} · {item['owner']}")
+                if item["next_action"]:
+                    st.caption(f"Следующее действие · {item['next_action']}")
+            checks = state.get("reviews", {}).get(ref, {})
+            for visit_id, item in checks.items():
+                st.write(f"**{item['outcome']}** · визит № {visit_id} · {item['date']}")
+                if item["note"]:
+                    st.write(item["note"])
+            if not contacts and not checks:
+                st.caption("Записей пока нет.")
+
+    with actions.container(key="work_panel"):
+        if review:
+            st.subheader("Сверка этапа")
+            st.caption(signal.message)
+            with st.form(f"review-{ref}-{signal.visit.id}"):
+                outcome = st.selectbox("Результат сверки", ("Этап требует сверки", "Этап завершён", "Приглашение уместно"))
+                note = st.text_area("Заметка для сотрудника", max_chars=500, height=78)
+                if st.form_submit_button("Завершить сверку", type="primary"):
+                    try:
+                        confirm_review(patient, signal.visit.id, outcome, note, as_of, path=workflow_path)
+                        st.session_state.action_feedback = "Сверка записана. Очередь обновлена."
+                        st.rerun()
+                    except (ValueError, OSError) as exc:
+                        st.error(str(exc))
+        else:
+            contact_view(candidate, state, records[patient], blocks.get(patient, ""), as_of, workflow_path, cooldown_days)
+
+
+def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldown_days):
+    patient, signal = candidate.patient, candidate.action
+    ref = patient_ref(patient)
+    key = f"{workflow_path.stem}-{ref}-{signal.visit.id}-{signal.rule}"
+    status_tab, message_tab, result_tab = st.tabs(("Статус и сверка", "Черновик", "Результат контакта"))
+    with status_tab:
+        current = record.get("status", STATUSES[0])
+        st.subheader("Можно ли связаться?")
+        if reason:
+            st.warning(reason)
+        status = st.selectbox("Статус контакта", STATUSES, index=STATUSES.index(current), key=f"status-{key}")
+        if st.button("Сохранить статус", type="primary", key=f"save-status-{key}"):
+            try:
+                save_patient(patient, status, path=workflow_path)
+                st.session_state.action_feedback = "Статус сохранён."
+                st.rerun()
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+        verified = st.checkbox("Сверены возможность контакта, будущая запись, план и получатель",
+                               key=f"verified-{key}-{as_of}-{signal.threshold}")
+    allowed = verified and not reason and current == "Можно связаться"
+
+    with message_tab:
+        st.subheader("Черновик сообщения")
+        if not allowed:
+            st.caption("Сохраните статус «Можно связаться» и подтвердите сверку на первой вкладке.")
+        channel_col, tone_col = st.columns(2)
+        channel = channel_col.selectbox("Канал", tuple(LIMITS), key=f"draft-channel-{key}")
+        tone = tone_col.selectbox("Стиль", TONES, key=f"draft-tone-{key}")
+        context = build_context(candidate, channel, tone)
+        client = None
+        try:
+            client = configured_gigachat_client()
+        except GenerationError as exc:
+            st.error(str(exc))
+        has_ai = client is not None and client.configured
+        editor = f"editor-{key}-{channel}-{tone}"
+        ai, template = st.columns(2)
+        if ai.button("Создать с GigaChat", type="primary", disabled=not allowed or not has_ai, key=f"ai-{key}"):
+            with st.spinner("Готовлю черновик…"):
+                generated = generate_draft(candidate, channel, tone, client, verified=allowed)
+            st.session_state[editor] = generated.text
+            st.session_state[editor + "-source"] = (generated.provider, generated.model, generated.text)
+            if generated.fallback_reason:
+                st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
+        if template.button("Подставить шаблон", disabled=not allowed, key=f"template-{key}"):
+            text = fallback_text(context)
+            st.session_state[editor] = text
+            st.session_state[editor + "-source"] = ("Шаблон", "", text)
+        st.session_state.setdefault(editor, fallback_text(context))
+        text = st.text_area("Текст сообщения", key=editor, height=125)
+        st.caption(f"{len(text)} / {LIMITS[channel]} символов")
+        provider, model, original = st.session_state.get(editor + "-source", ("Шаблон", "", fallback_text(context)))
+        st.caption(f"Источник · {provider}" + (f" · {model}" if model else ""))
+        if st.button("Сохранить редакцию", disabled=not allowed or len(text) > LIMITS[channel], key=f"save-draft-{key}"):
+            try:
+                checked_text = validate_message(text, context)
+                if text != original:
+                    provider += " + редакция сотрудника"
+                save_draft(patient, signal.rule, checked_text, provider, model, channel, PROMPT_VERSION, path=workflow_path)
+                state = load_state(workflow_path)
+                st.success("Редакция сохранена. Отправку выполните в системе клиники.")
+            except (GenerationError, ValueError, OSError) as exc:
+                st.error(f"Черновик не сохранён. {exc}")
+        with st.expander("История редакций"):
+            saved = [item for item in state["drafts"] if item.get("patient_ref") == ref]
+            if saved:
+                st.dataframe(pd.DataFrame([{
+                    "Сохранено": item.get("saved_at"), "Текст": item.get("text"),
+                    "Источник": item.get("provider"), "Канал": item.get("channel"),
+                } for item in reversed(saved[-20:])]), hide_index=True, width="stretch")
+            else:
+                st.caption("Сохранённых редакций пока нет.")
+        with st.expander("Настройки GigaChat и данные запроса"):
+            st.caption(f"Подключён GigaChat · {client.model}" if has_ai else "GigaChat без ключа · доступен шаблон.")
+            st.json(context)
+            if st.button("Проверить подключение", disabled=not has_ai, key=f"check-{key}"):
+                try:
+                    connection = client.check_connection()
+                    if connection["model_available"]:
+                        st.success("Авторизация пройдена, выбранная модель доступна.")
+                    else:
+                        st.warning("Доступные модели · " + ", ".join(connection["models"]))
+                except GenerationError as exc:
+                    st.error(str(exc))
+
+    with result_tab:
+        st.subheader("Зафиксировать результат")
+        if not allowed:
+            st.caption("Для записи результата подтвердите сверку на первой вкладке.")
+        with st.form(f"result-{key}"):
+            day_col, channel_col = st.columns(2)
+            last_possible_day = min(as_of, date.today())
+            day = day_col.date_input("Дата контакта", value=last_possible_day, max_value=last_possible_day, format="DD.MM.YYYY")
+            channel = channel_col.selectbox("Канал контакта", ("Звонок", *LIMITS))
+            outcome = st.selectbox("Исход контакта", tuple(CONTACT_OUTCOMES), index=None, placeholder="Выберите исход")
+            owner = st.text_input("Ответственный", value=record.get("owner", ""), max_chars=80)
+            next_action = st.date_input("Следующее действие", value=None, format="DD.MM.YYYY")
+            if st.form_submit_button("Записать результат", disabled=not allowed, type="primary"):
+                try:
+                    record_contact(patient, day, outcome, channel, owner, next_action,
+                                   as_of=as_of, cooldown=cooldown_days, path=workflow_path)
+                    st.session_state.action_feedback = "Результат контакта сохранён в журнале."
+                    st.rerun()
+                except (ValueError, OSError) as exc:
+                    st.error(str(exc))

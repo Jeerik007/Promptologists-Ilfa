@@ -48,7 +48,7 @@ class Signal:
             HISTORY_REVIEW: "В истории есть временная работа или первый этап; последующие визиты не подтверждают его завершение.",
             ORTHO: "В истории есть явно записанная плановая ортодонтическая коррекция. Срок — настройка для сверки.",
             HYGIENE: "В истории есть профессиональная гигиена. Повторный визит требует сверки с планом клиники.",
-            REGULAR: "Есть не менее трёх разных дней с услугами и длительный перерыв после последней карточки.",
+            REGULAR: "Достигнут минимум дней с услугами; после последней карточки был длительный перерыв.",
         }
         return f"{descriptions[self.rule]} {base}"
 
@@ -71,7 +71,7 @@ class Candidate:
 def group_visits(visits: list[Visit]) -> dict[str, list[Visit]]:
     groups = defaultdict(list)
     for visit in sorted(visits, key=lambda v: (v.day, v.id)):
-        groups[visit.patient].append(visit)
+        groups[visit.group_key].append(visit)
     return dict(groups)
 
 
@@ -113,11 +113,14 @@ def contact_queue(
     groups: dict[str, list[Visit]], as_of: date, return_days: int,
     implant_days: int = DEFAULT_IMPLANT_DAYS, review_days: int = DEFAULT_REVIEW_DAYS,
     *, hygiene_days: int = 180, ortho_days: int = 60, regular_days: int = 180,
-    history_review: bool = False, recent_days: int = 30,
+    history_review: bool = False, recent_days: int = 30, closed_reviews=None,
+    regular_min: int = 3, callbacks=None,
 ) -> list[Candidate]:
     if min(return_days, implant_days, review_days, hygiene_days, ortho_days, regular_days, recent_days) < 1:
         raise ValueError("Интервалы должны быть положительными")
     candidates = []
+    closed_reviews = closed_reviews or {}
+    callbacks = callbacks or set()
     for patient, history in groups.items():
         history = sorted((v for v in history if v.day <= as_of), key=lambda v: (v.day, v.id))
         signals = []
@@ -126,11 +129,12 @@ def contact_queue(
             continue
         last = visits[-1]
         elapsed = (as_of - last.day).days
-        match = latest_match([last], TEMPORARY)
+        open_visits = [visit for visit in visits if visit.id not in closed_reviews.get(patient, ())]
+        match = latest_match([visit for visit in open_visits if visit.day == last.day], TEMPORARY)
         if match and elapsed >= review_days:
-            signals.append(Signal(REVIEW, review_days, last, match[1], elapsed,
+            signals.append(Signal(REVIEW, review_days, match[0], match[1], elapsed,
                 "Сверьте план и статус лечения в клинической системе. Уточните, нужна ли связь с пациентом."))
-        earlier = latest_match(visits[:-1], TEMPORARY)
+        earlier = latest_match([visit for visit in open_visits if visit.day < last.day], TEMPORARY) if history_review and not match else None
         if history_review and not match and earlier and (as_of - earlier[0].day).days >= review_days:
             signals.append(Signal(HISTORY_REVIEW, review_days, earlier[0], earlier[1],
                 (as_of - earlier[0].day).days,
@@ -153,7 +157,7 @@ def contact_queue(
             if found and (as_of - found[0].day).days >= threshold and last_card_elapsed >= recent_days:
                 signals.append(Signal(rule, threshold, found[0], found[1], (as_of - found[0].day).days,
                     "Здравствуйте! Это клиника «Ильфа». Предлагаем согласовать повторный визит. Подобрать удобное время?"))
-        if len({v.day for v in visits}) >= 3 and last_card_elapsed >= regular_days:
+        if len({v.day for v in visits}) >= regular_min and last_card_elapsed >= regular_days:
             signals.append(Signal(REGULAR, regular_days, last, None, last_card_elapsed,
                 "Здравствуйте! Это клиника «Ильфа». Если вы планируете новый визит, поможем подобрать удобное время. Связаться с вами для записи?"))
         if len(history) == 1 and elapsed >= return_days and last_card_elapsed >= recent_days:
@@ -162,4 +166,5 @@ def contact_queue(
                 "Если хотите записаться на повторный визит, мы поможем подобрать удобное время."))
         if signals:
             candidates.append(Candidate(patient, signals[0], tuple(signals[1:])))
-    return sorted(candidates, key=lambda c: (RULES.index(c.action.rule), -c.action.days, c.action.visit.id))
+    return sorted(candidates, key=lambda c: (c.action.rule not in INTERNAL_RULES,
+        c.patient not in callbacks, RULES.index(c.action.rule), -(c.action.days - c.action.threshold), c.action.visit.id))

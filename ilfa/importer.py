@@ -10,10 +10,17 @@ from ilfa.model import Service, Visit
 
 
 VISIT_FILENAME = re.compile(r"Визит\s*№\s*(\d+)\.xls", re.IGNORECASE)
+PATIENT_ID_HEADERS = {"id пациента", "идентификатор пациента", "код пациента", "patient_id"}
 
 
 def clean(value) -> str:
     return " ".join(str(value).split()) if value is not None else ""
+
+
+def patient_identifier(value) -> str | None:
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return (str(value).strip() or None) if value is not None else None
 
 
 def parse_day(value) -> date:
@@ -86,15 +93,20 @@ def read_xlsx(path: Path) -> list[Visit]:
             raise ValueError(f"Отсутствуют поля: {', '.join(sorted(missing))}")
         indexes = [columns.index(field) for field in fields]
         quantity_index = columns.index("Количество") if "Количество" in columns else None
+        id_index = next((i for i, name in enumerate(columns) if name.casefold() in PATIENT_ID_HEADERS), None)
         for row_number, row in enumerate(rows, start=2):
             if not any(clean(cell) for cell in row):
                 continue
             num, visit_day, last, first, name, total = [row[i] for i in indexes]
             try:
                 ident, day, patient = visit_number(num), parse_day(visit_day), patient_key(last, first)
-                visit = visits.setdefault(ident, Visit(ident, day, patient))
-                if (visit.day, visit.patient) != (day, patient):
+                patient_id = patient_identifier(row[id_index]) if id_index is not None else None
+                visit = visits.setdefault(ident, Visit(ident, day, patient, patient_id=patient_id))
+                if (visit.day, visit.patient) != (day, patient) or (
+                    visit.patient_id and patient_id and visit.patient_id != patient_id
+                ):
                     raise ValueError(f"Конфликт данных для визита № {ident}")
+                visit.patient_id = visit.patient_id or patient_id
                 if line := service_line(name, total, row[quantity_index] if quantity_index is not None else None):
                     visit.services.append(line)
             except (ValueError, InvalidOperation) as exc:
@@ -137,7 +149,9 @@ def read_xls(path: Path) -> Visit:
         if date_cell.ctype == xlrd.XL_CELL_DATE:
             value = xlrd.xldate_as_datetime(value, workbook.datemode)
         patient = patient_key(metadata["фамилия"].value, metadata["имя"].value)
-        visit = Visit(number, parse_day(value), patient)
+        id_cell = next((cell for field, cell in metadata.items() if field in PATIENT_ID_HEADERS), None)
+        visit = Visit(number, parse_day(value), patient,
+                      patient_id=patient_identifier(id_cell.value) if id_cell else None)
         for i in range(header + 1, sheet.nrows):
             name = sheet.cell_value(i, 0)
             if clean(name).casefold().rstrip(":") in {"итого", "всего", "итого к оплате"}:

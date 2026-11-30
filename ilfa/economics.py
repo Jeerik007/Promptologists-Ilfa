@@ -118,10 +118,10 @@ def observed_economics(visits: list[Visit], observation_end: date, costs=None,
         if visit.revenue is not None:
             m["revenue"] += visit.revenue
         if visit.documented_services:
-            m["active"].add(visit.patient)
-            m["visit_days"].add((visit.patient, visit.day))
+            m["active"].add(visit.group_key)
+            m["visit_days"].add((visit.group_key, visit.day))
             if visit.revenue is not None:
-                m["known_day_amounts"][(visit.patient, visit.day)] += visit.revenue
+                m["known_day_amounts"][(visit.group_key, visit.day)] += visit.revenue
         for line in visit.services:
             key = line.name or "Название отсутствует"
             r = service_rows.setdefault(key, {"service": key, "category": category(line.name),
@@ -130,7 +130,7 @@ def observed_economics(visits: list[Visit], observation_end: date, costs=None,
                 "costed_lines": 0, "covered_revenue": ZERO, "direct_cost_known": ZERO,
                 "minutes_known": ZERO, "timed_costed_lines": 0})
             r["lines"] += 1
-            r["patients"].add(visit.patient)
+            r["patients"].add(visit.group_key)
             r["visits"].add(visit.id)
             if line.quantity is not None:
                 r["quantity"] += line.quantity

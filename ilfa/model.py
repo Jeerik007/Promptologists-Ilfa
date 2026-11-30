@@ -16,6 +16,11 @@ class Visit:
     day: date
     patient: str
     services: list[Service] = field(default_factory=list)
+    patient_id: str | None = None
+
+    @property
+    def group_key(self) -> str:
+        return f"id:{self.patient_id}" if self.patient_id else self.patient
 
     @property
     def documented_services(self) -> list[str]:
@@ -28,8 +33,10 @@ class Visit:
 
 
 def visits_compatible(old: Visit, new: Visit) -> bool:
-    """Unknown quantity can be enriched; conflicting known values cannot."""
-    return ((old.id, old.day, old.patient) == (new.id, new.day, new.patient)
+    """Unknown identifiers and quantities can be enriched."""
+    return ((old.id, old.day) == (new.id, new.day)
+            and (old.patient_id == new.patient_id if old.patient_id and new.patient_id
+                 else old.patient == new.patient)
             and len(old.services) == len(new.services)
             and all(a.name == b.name and a.amount == b.amount
                     and (a.quantity is None or b.quantity is None or a.quantity == b.quantity)
