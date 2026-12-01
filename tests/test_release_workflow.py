@@ -77,7 +77,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
                 save_patient("A", "Можно связаться", path=path)
                 record_contact("A", today, "Связались", "Мессенджер", "Администратор", None,
-                               as_of=today, path=path, cooldown=30)
+                               path=path, cooldown=30)
                 self.assertEqual(review_decisions(load_state(path), "A", history, today), ({1}, {}))
 
     def test_callback_holds_contact_until_scheduled_day_and_persists_owner(self):
@@ -87,7 +87,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             path = Path(folder) / "workflow.json"
             save_patient("A", "Можно связаться", path=path)
             record_contact("A", day, "Попросил перезвонить", "Звонок", "Администратор", next_day,
-                           as_of=day, cooldown=30, path=path)
+                           cooldown=30, path=path)
             state = load_state(path)
             ref = patient_ref("A")
             self.assertIn("Следующее действие", blocked_reason(state["patients"][ref], day))
@@ -95,8 +95,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertEqual(state["contacts"][ref][0]["owner"], "Администратор")
             with self.assertRaises(ValueError):
                 record_contact("A", day, "Попросил перезвонить", "Звонок", "Администратор", next_day,
-                               as_of=next_day, cooldown=30, path=path)
+                               cooldown=30, path=path)
             self.assertEqual(len(load_state(path)["contacts"][ref]), 1)
+
+    def test_contact_uses_actual_day_for_the_journal_and_cooldown(self):
+        today = date.today()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "workflow.json"
+            save_patient("A", "Можно связаться", path=path)
+            details = ("Связались", "Мессенджер", "Администратор", None)
+            with self.assertRaisesRegex(ValueError, "позже сегодняшней"):
+                record_contact("A", today + timedelta(days=1), *details, path=path, cooldown=30)
+            record_contact("A", today - timedelta(days=30), *details, path=path, cooldown=30)
+            with self.assertRaisesRegex(ValueError, "статус и паузу"):
+                record_contact("A", today - timedelta(days=1), *details, path=path, cooldown=30)
+            record_contact("A", today, *details, path=path, cooldown=30)
+            state = load_state(path)
+            self.assertEqual(state["contacts"][patient_ref("A")][-1]["date"], today.isoformat())
+            self.assertTrue(blocked_reason(state["patients"][patient_ref("A")], today))
 
     def test_pilot_keeps_original_denominators_and_blocks_overlapping_cohort_after_id_upgrade(self):
         start = date.today() - timedelta(days=63)

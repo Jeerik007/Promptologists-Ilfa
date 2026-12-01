@@ -113,9 +113,11 @@ def save_patient(patient, status, contacted_on=None, path=DEFAULT_PATH):
             record["contacted_on"] = contacted_on.isoformat()
 
 
-def record_contact(patient, day, outcome, channel, owner, next_action, *, as_of, cooldown, path=DEFAULT_PATH):
-    if outcome not in CONTACT_OUTCOMES or day > min(as_of, date.today()):
-        raise ValueError("Проверьте результат и дату контакта")
+def record_contact(patient, day, outcome, channel, owner, next_action, *, cooldown, path=DEFAULT_PATH):
+    if outcome not in CONTACT_OUTCOMES:
+        raise ValueError("Выберите исход контакта")
+    if day > date.today():
+        raise ValueError("Дата контакта не может быть позже сегодняшней")
     owner = owner.strip()
     if not owner or len(owner) > 80:
         raise ValueError("Укажите ответственного, до 80 символов")
@@ -124,11 +126,11 @@ def record_contact(patient, day, outcome, channel, owner, next_action, *, as_of,
     ref = patient_ref(patient)
     with edit_workflow(path) as state:
         record = state["patients"].get(ref, {})
-        if record.get("status") != "Можно связаться" or blocked_reason(record, as_of, cooldown):
-            raise ValueError("Сначала проверьте актуальный статус и паузу контакта")
         latest = record.get("attempted_on") or record.get("contacted_on")
         if latest and day.isoformat() < latest:
             raise ValueError("Дата контакта раньше предыдущей попытки")
+        if record.get("status") != "Можно связаться" or blocked_reason(record, day, cooldown):
+            raise ValueError("Сначала проверьте статус и паузу на дату контакта")
         item = {"date": day.isoformat(), "outcome": outcome, "channel": channel, "owner": owner,
                 "next_action": next_action.isoformat() if next_action else None}
         history = state.setdefault("contacts", {}).setdefault(ref, [])

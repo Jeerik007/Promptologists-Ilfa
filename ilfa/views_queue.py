@@ -166,6 +166,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
     ref = patient_ref(patient)
     key = f"{workflow_path.stem}-{ref}-{signal.visit.id}-{signal.rule}"
     review = candidate.needs_review
+    today = date.today()
     verification_key = f"verified-{key}-{as_of}-{signal.threshold}"
     with st.container():
         if review:
@@ -194,7 +195,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                 note = st.text_area("Заметка для сотрудника", max_chars=500, height=78, key=review_key)
                 if st.form_submit_button("Завершить сверку", type="primary"):
                     try:
-                        confirm_review(patient, signal.visit.id, outcome, note, as_of, path=workflow_path, rule=signal.rule)
+                        confirm_review(patient, signal.visit.id, outcome, note, today, path=workflow_path, rule=signal.rule)
                         st.session_state.action_feedback = (
                             "Приглашение подтверждено. После проверки контакта можно подготовить черновик ниже."
                             if outcome == "Приглашение уместно" else "Этап закрыт. Показано следующее основание, если оно есть."
@@ -301,8 +302,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             st.caption("Станет доступен после подтверждения возможности контакта выше.")
         with st.form(f"result-{key}"):
             day_col, channel_col = st.columns(2)
-            last_possible_day = min(as_of, date.today())
-            day = day_col.date_input("Дата контакта", value=last_possible_day, max_value=last_possible_day, format="DD.MM.YYYY")
+            day = day_col.date_input("Дата контакта", value=today, max_value=today, format="DD.MM.YYYY")
             channel = channel_col.selectbox("Канал контакта", ("Звонок", *LIMITS))
             outcome = st.selectbox("Исход контакта", tuple(CONTACT_OUTCOMES), index=None, placeholder="Выберите исход")
             owner = st.text_input("Ответственный", value=record.get("owner", ""), max_chars=80)
@@ -310,7 +310,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             if st.form_submit_button("Записать результат", disabled=not allowed, type="primary"):
                 try:
                     record_contact(patient, day, outcome, channel, owner, next_action,
-                                   as_of=as_of, cooldown=cooldown_days, path=workflow_path)
+                                   cooldown=cooldown_days, path=workflow_path)
                     st.session_state.action_feedback = "Результат контакта сохранён в журнале."
                     st.rerun()
                 except (ValueError, OSError) as exc:

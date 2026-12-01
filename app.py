@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from html import escape
 from pathlib import Path
 
@@ -200,7 +200,9 @@ records = {key: contact_record(state, key, history) for key, history in all_grou
 identified_names = {visit.patient for visit in all_visits if visit.patient_id}
 legacy_names = {visit.patient for visit in all_visits if not visit.patient_id}
 ambiguous_names = identified_names & legacy_names
-pilot_members, pilot_visits = active_members(state, as_of)
+# The report date selects visit history. The queue acts on current contact decisions.
+workflow_day = date.today() if page == "Очередь" else as_of
+pilot_members, pilot_visits = active_members(state, workflow_day)
 pilot_memberships = {}
 for key, history in all_groups.items():
     if direct_member := pilot_members.get(patient_ref(key)):
@@ -212,10 +214,10 @@ for key, history in all_groups.items():
 callbacks = {
     key for key, record in records.items()
     if record.get("outcome") == "Попросил перезвонить" and record.get("next_action")
-    and record["next_action"] <= as_of.isoformat()
+    and record["next_action"] <= workflow_day.isoformat()
 }
 decisions = {
-    key: review_decisions(state, key, history, as_of)
+    key: review_decisions(state, key, history, workflow_day)
     for key, history in groups.items()
 }
 queue = contact_queue(groups, as_of, return_days, implant_days, review_days,
@@ -234,7 +236,7 @@ for candidate in queue:
         blocks[key] = "Нужен ID на всех карточках с этим именем"
     elif pilot_memberships.get(key) == "Контроль":
         blocks[key] = "Контрольная группа пилота"
-    elif reason := blocked_reason(records[key], as_of, cooldown_days):
+    elif reason := blocked_reason(records[key], workflow_day, cooldown_days):
         blocks[key] = reason
 
 if page == "Аналитика":
