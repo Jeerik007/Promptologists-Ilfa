@@ -24,7 +24,7 @@ class AllRuleGenerationTests(unittest.TestCase):
             context = json.loads(payload["messages"][1]["content"])
             text = ("Сверьте план и статус этапа в системе клиники."
                     if context.get("task") == "internal_review"
-                    else "Здравствуйте! Клиника «Ильфа». Подобрать время повторного визита?")
+                    else fallback_text(context))
             return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"text": text})}}]}
 
         client = GigaChatClient(access_token="test", transport=transport)
@@ -56,7 +56,8 @@ class AllRuleGenerationTests(unittest.TestCase):
         calls = []
         def transport(url, headers, body):
             calls.append(json.loads(body))
-            text = "Ильфа. Скидка 50% на визит." if len(calls) == 1 else "Ильфа. Подобрать время визита?"
+            context = json.loads(calls[-1]["messages"][1]["content"])
+            text = "Ильфа. Скидка 50% на визит." if len(calls) == 1 else fallback_text(context)
             return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"text": text})}}]}
         client = GigaChatClient(access_token="test", transport=transport)
         result = generate_draft(candidate(next(rule for rule in RULES if rule not in INTERNAL_RULES)), client=client, verified=True)
