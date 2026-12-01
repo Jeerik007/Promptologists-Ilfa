@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 from ilfa.rules import INTERNAL_RULES, IMPLANT, ORTHO, RETURN, HYGIENE, REGULAR
 
-PROMPT_VERSION = "ilfa-contact-v4"
+PROMPT_VERSION = "ilfa-contact-v5"
 LIMITS = {"Мессенджер": 450, "SMS": 160}
 TONES = ("Нейтральный", "Тёплый", "Краткий")
 REPLY_OPTIONS = ("Не указано", "Продолжить в переписке", "Согласовать звонок")
@@ -50,7 +50,7 @@ class Draft:
 
 def build_context(candidate, channel="Мессенджер", tone="Нейтральный", *,
                   reply=REPLY_OPTIONS[0], window=VISIT_WINDOWS[0], situation=CONTACT_SITUATIONS[0]):
-    if candidate.action.rule in INTERNAL_RULES:
+    if candidate.needs_review:
         raise GenerationError("Сначала нужна внутренняя проверка этапа лечения")
     if channel not in LIMITS or tone not in TONES:
         raise GenerationError("Неизвестный канал или стиль")
@@ -66,6 +66,8 @@ def build_context(candidate, channel="Мессенджер", tone="Нейтра�
         purpose = "предложить согласовать повторный профилактический визит"
     if rule == REGULAR:
         purpose = "предложить пациенту согласовать повторный визит после перерыва"
+    if candidate.invitation_approved:
+        purpose = "предложить согласовать следующий визит по подтверждённому плану"
     context = {"clinic":"Ильфа", "purpose":purpose,
             "relationship":"после первого обращения" if rule == RETURN else "пациент обращался ранее",
             "channel":channel,"tone":tone,"max_chars":LIMITS[channel]}
@@ -86,6 +88,7 @@ def fallback_text(context):
         "предложить согласовать повторный профилактический визит": "профилактического визита",
         "предложить пациенту согласовать повторный визит после перерыва": "следующего визита",
         "предложить согласовать повторный визит": "повторного визита",
+        "предложить согласовать следующий визит по подтверждённому плану": "следующего визита",
     }
     visit = visit_types.get(purpose, "повторного визита")
     if any(field in context for field in ("reply_preference", "visit_window", "situation")):

@@ -8,12 +8,11 @@ import streamlit as st
 
 from ilfa.generation import (
     GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
-    generate_draft, generate_review, patient_name, validate_personalized_message, review_context,
+    generate_draft, generate_review, patient_name, validate_personalized_message,
     CONTACT_SITUATIONS, REPLY_OPTIONS, VISIT_WINDOWS,
 )
-from ilfa.rules import INTERNAL_RULES, RULES
+from ilfa.rules import RULES
 from ilfa.ui_format import day_label, money
-from ilfa.views_draft_experiment import experiment_view
 from ilfa.workflow import (
     CONTACT_OUTCOMES, STATUSES, confirm_review, load_state, patient_ref,
     record_contact, save_draft, save_patient,
@@ -45,7 +44,7 @@ def configured_gigachat_client():
 
 def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blocks, cooldown_days):
     visible = [candidate for candidate in queue if not blocks.get(candidate.patient)]
-    reviews = sum(candidate.action.rule in INTERNAL_RULES for candidate in visible)
+    reviews = sum(candidate.needs_review for candidate in visible)
     columns = st.columns(3, gap="small")
     columns[0].metric("Внутренние проверки", reviews)
     columns[1].metric("Кандидаты на контакт", len(visible) - reviews)
@@ -82,7 +81,7 @@ def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blo
         for candidate in filtered:
             patient = candidate.patient
             record = records[patient]
-            needs_review = candidate.action.rule in INTERNAL_RULES
+            needs_review = candidate.needs_review
             blocked = blocks.get(patient)
             is_callback = record.get("outcome") == "Попросил перезвонить" and not blocked
             if needs_review:
@@ -91,6 +90,8 @@ def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blo
                 next_step = day_label(date.fromisoformat(record["next_action"]))
             elif blocked:
                 next_step = "Сверить ограничение"
+            elif candidate.invitation_approved:
+                next_step = "Подготовить сообщение" if record.get("status") == "Можно связаться" else "Подтвердить возможность контакта"
             else:
                 next_step = "Сверить возможность контакта"
             rows.append({
@@ -121,7 +122,6 @@ def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blo
     candidate = filtered[position]
     patient, signal = candidate.patient, candidate.action
     ref = patient_ref(patient)
-    review = signal.rule in INTERNAL_RULES
     details, actions = st.columns([1, 1.14], gap="medium")
     with details.container(key="patient_panel"):
         st.caption(aliases[patient])
@@ -130,8 +130,9 @@ def queue_view(queue, groups, aliases, as_of, workflow_path, state, records, blo
         st.markdown(f"**Визит № {signal.visit.id} · {day_label(signal.visit.day)}**")
         if signal.service:
             st.write(signal.service)
-        if candidate.other:
+        if candidate.invitation_approved or candidate.other:
             st.caption(candidate.priority_note)
+        if candidate.other:
             st.caption("Другие основания · " + ", ".join(item.rule.lower() for item in candidate.other))
         with st.expander("История визитов"):
             for visit in reversed(groups[patient]):
@@ -164,12 +165,13 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
     patient, signal = candidate.patient, candidate.action
     ref = patient_ref(patient)
     key = f"{workflow_path.stem}-{ref}-{signal.visit.id}-{signal.rule}"
-    review = signal.rule in INTERNAL_RULES
-    status_tab, message_tab, result_tab = st.tabs(("Статус и сверка", "Черновик", "Результат контакта"))
-    with status_tab:
+    review = candidate.needs_review
+    verification_key = f"verified-{key}-{as_of}-{signal.threshold}"
+    with st.container():
         if review:
             st.subheader("Сверка этапа")
             st.caption(signal.message)
+            st.info("Если по итогам сверки нужен следующий визит, выберите «Приглашение уместно». В этой карточке откроется подготовка сообщения пациенту.")
             review_key = f"review-note-{ref}-{signal.visit.id}"
             try:
                 review_client = configured_gigachat_client()
@@ -187,12 +189,16 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             if not has_review_ai:
                 st.caption("Для заметки GigaChat настройте ключ подключения.")
             with st.form(f"review-{ref}-{signal.visit.id}"):
-                outcome = st.selectbox("Результат сверки", ("Этап требует сверки", "Этап завершён", "Приглашение уместно"))
+                outcome = st.selectbox("Результат сверки", ("Приглашение уместно", "Этап завершён"), index=None,
+                                       placeholder="Выберите после сверки")
                 note = st.text_area("Заметка для сотрудника", max_chars=500, height=78, key=review_key)
                 if st.form_submit_button("Завершить сверку", type="primary"):
                     try:
-                        confirm_review(patient, signal.visit.id, outcome, note, as_of, path=workflow_path)
-                        st.session_state.action_feedback = "Сверка записана. Очередь обновлена."
+                        confirm_review(patient, signal.visit.id, outcome, note, as_of, path=workflow_path, rule=signal.rule)
+                        st.session_state.action_feedback = (
+                            "Приглашение подтверждено. После проверки контакта можно подготовить черновик ниже."
+                            if outcome == "Приглашение уместно" else "Этап закрыт. Показано следующее основание, если оно есть."
+                        )
                         st.rerun()
                     except (ValueError, OSError) as exc:
                         st.error(str(exc))
@@ -208,29 +214,29 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                 st.rerun()
             except (ValueError, OSError) as exc:
                 st.error(str(exc))
-        verified = st.checkbox("Сверены возможность контакта, будущая запись, план и получатель",
-                               key=f"verified-{key}-{as_of}-{signal.threshold}")
-    allowed = verified and not review and not reason and current == "Можно связаться"
-
-    with message_tab:
-        st.subheader("Черновик сообщения")
         if review:
-            st.caption("Сначала завершите сверку этапа на первой вкладке.")
-        elif not allowed:
-            st.caption("Сохраните статус «Можно связаться» и подтвердите сверку на первой вкладке.")
+            return
+        verified = st.checkbox("Сверены возможность контакта, будущая запись, план и получатель",
+                               key=verification_key, disabled=bool(reason) or current != "Можно связаться")
+    allowed = verified and not reason and current == "Можно связаться"
+
+    with st.container(border=True):
+        st.subheader("Черновик сообщения")
+        if not allowed:
+            st.caption("Станет доступен после подтверждения возможности контакта выше.")
+        if candidate.invitation_approved:
+            st.caption("Приглашение подтверждено по результату сверки этого визита.")
         channel_col, tone_col = st.columns(2)
         channel = channel_col.selectbox("Канал", tuple(LIMITS), key=f"draft-channel-{key}")
         tone = tone_col.selectbox("Стиль", TONES, key=f"draft-tone-{key}")
-        options = {}
-        if not review:
-            with st.expander("Уточнить условия контакта", expanded=allowed):
-                st.caption("Укажи только то, что подтверждено в карточке или разговоре с пациентом.")
-                options = {
-                    "situation": st.selectbox("Ситуация", CONTACT_SITUATIONS, key=f"situation-{key}"),
-                    "reply": st.selectbox("Как продолжить контакт", REPLY_OPTIONS, key=f"reply-{key}"),
-                    "window": st.selectbox("Какое время можно предложить", VISIT_WINDOWS, key=f"window-{key}"),
-                }
-        context = review_context(candidate) if review else build_context(candidate, channel, tone, **options)
+        with st.expander("Уточнить условия контакта"):
+            st.caption("Укажи только то, что подтверждено в карточке или разговоре с пациентом.")
+            options = {
+                "situation": st.selectbox("Ситуация", CONTACT_SITUATIONS, key=f"situation-{key}"),
+                "reply": st.selectbox("Как продолжить контакт", REPLY_OPTIONS, key=f"reply-{key}"),
+                "window": st.selectbox("Какое время можно предложить", VISIT_WINDOWS, key=f"window-{key}"),
+            }
+        context = build_context(candidate, channel, tone, **options)
         name = patient_name(signal.visit)
         client = None
         try:
@@ -249,7 +255,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             except GenerationError as exc:
                 st.error(str(exc))
         st.session_state.setdefault(editor, "")
-        text = st.text_area("Текст сообщения", key=editor, height=125, disabled=review)
+        text = st.text_area("Текст сообщения", key=editor, height=125, disabled=not allowed)
         st.caption(f"{len(text)} / {LIMITS[channel]} символов")
         source = st.session_state.get(editor + "-source")
         provider, model, original = (source.provider, source.model, source.text) if source else ("Вручную", "", text)
@@ -288,15 +294,11 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                         st.warning("Доступные модели · " + ", ".join(connection["models"]))
                 except GenerationError as exc:
                     st.error(str(exc))
-        if not review:
-            experiment_view(candidate, client, context, options, allowed, workflow_path, key)
 
-    with result_tab:
-        st.subheader("Зафиксировать результат")
-        if review:
-            st.caption("Сначала завершите сверку этапа на первой вкладке.")
-        elif not allowed:
-            st.caption("Для записи результата подтвердите сверку на первой вкладке.")
+    with st.container(border=True):
+        st.subheader("Результат контакта")
+        if not allowed:
+            st.caption("Станет доступен после подтверждения возможности контакта выше.")
         with st.form(f"result-{key}"):
             day_col, channel_col = st.columns(2)
             last_possible_day = min(as_of, date.today())

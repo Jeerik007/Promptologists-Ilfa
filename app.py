@@ -10,7 +10,7 @@ from ilfa.analysis import analyze
 from ilfa.demo import DEMO_DATE, demo_visits
 from ilfa.pilot import active_members
 from ilfa.rules import (
-    CALIBRATION_WINDOW, DEFAULT_IMPLANT_DAYS, DEFAULT_REVIEW_DAYS, INTERNAL_RULES, RULES,
+    CALIBRATION_WINDOW, DEFAULT_IMPLANT_DAYS, DEFAULT_REVIEW_DAYS, RULES,
     calibration, contact_queue, group_visits,
 )
 from ilfa.storage import DB_PATH, read_visits
@@ -19,7 +19,7 @@ from ilfa.views_economics import economy_view
 from ilfa.views_pilot import pilot_view
 from ilfa.views_queue import queue_view
 from ilfa.generation import patient_name
-from ilfa.workflow import blocked_reason, contact_record, load_state, patient_ref
+from ilfa.workflow import blocked_reason, contact_record, load_state, patient_ref, review_decisions
 
 
 st.set_page_config(page_title="Ильфа · Возврат пациентов", page_icon="✚", layout="wide")
@@ -214,20 +214,20 @@ callbacks = {
     if record.get("outcome") == "Попросил перезвонить" and record.get("next_action")
     and record["next_action"] <= as_of.isoformat()
 }
-closed = {
-    key: {visit.id for visit in history if (review := state.get("reviews", {}).get(patient_ref(key), {}).get(str(visit.id)))
-          and review["date"] <= as_of.isoformat()}
+decisions = {
+    key: review_decisions(state, key, history, as_of)
     for key, history in groups.items()
 }
 queue = contact_queue(groups, as_of, return_days, implant_days, review_days,
     hygiene_days=hygiene_days, ortho_days=ortho_days, regular_days=regular_days,
     history_review=history_review, recent_days=recent_days, regular_min=regular_min,
-    closed_reviews=closed, callbacks=callbacks)
+    closed_reviews={key: decision[0] for key, decision in decisions.items()},
+    approved_reviews={key: decision[1] for key, decision in decisions.items()}, callbacks=callbacks)
 metrics = analyze(visits, groups, observation_end, queue, regular_min, high_threshold)
 
 blocks = {}
 for candidate in queue:
-    if candidate.action.rule in INTERNAL_RULES:
+    if candidate.needs_review:
         continue
     key = candidate.patient
     if any(visit.patient in ambiguous_names for visit in all_groups[key]):

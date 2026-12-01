@@ -58,9 +58,16 @@ class Candidate:
     patient: str
     action: Signal
     other: tuple[Signal, ...]
+    invitation_approved: bool = False
+
+    @property
+    def needs_review(self):
+        return self.action.rule in INTERNAL_RULES and not self.invitation_approved
 
     @property
     def priority_note(self):
+        if self.invitation_approved:
+            return "Сотрудник подтвердил приглашение по этому визиту."
         if not self.other:
             return "Сработало одно правило."
         if self.action.rule in INTERNAL_RULES:
@@ -114,12 +121,13 @@ def contact_queue(
     implant_days: int = DEFAULT_IMPLANT_DAYS, review_days: int = DEFAULT_REVIEW_DAYS,
     *, hygiene_days: int = 180, ortho_days: int = 60, regular_days: int = 180,
     history_review: bool = False, recent_days: int = 30, closed_reviews=None,
-    regular_min: int = 3, callbacks=None,
+    regular_min: int = 3, callbacks=None, approved_reviews=None,
 ) -> list[Candidate]:
     if min(return_days, implant_days, review_days, hygiene_days, ortho_days, regular_days, recent_days) < 1:
         raise ValueError("Интервалы должны быть положительными")
     candidates = []
     closed_reviews = closed_reviews or {}
+    approved_reviews = approved_reviews or {}
     callbacks = callbacks or set()
     for patient, history in groups.items():
         history = sorted((v for v in history if v.day <= as_of), key=lambda v: (v.day, v.id))
@@ -139,6 +147,15 @@ def contact_queue(
             signals.append(Signal(HISTORY_REVIEW, review_days, earlier[0], earlier[1],
                 (as_of - earlier[0].day).days,
                 "Сверьте завершённость более раннего этапа по зубу и плану лечения. Более поздний визит мог быть по другой причине."))
+        invitation = None
+        approvals = approved_reviews.get(patient, {})
+        approved = latest_match([visit for visit in visits if visit.id in approvals], TEMPORARY)
+        if approved:
+            visit, name = approved
+            newest_pending = signals[0].visit if signals else None
+            if newest_pending is None or (visit.day, visit.id) >= (newest_pending.day, newest_pending.id):
+                rule = approvals[visit.id] or (REVIEW if visit.day == last.day else HISTORY_REVIEW)
+                invitation = Signal(rule, review_days, visit, name, (as_of - visit.day).days, "")
         implant = latest_match(visits, INSTALL)
         removal = latest_match(visits, REMOVAL)
         if implant:
@@ -164,7 +181,9 @@ def contact_queue(
             signals.append(Signal(RETURN, return_days, last, last.documented_services[0], elapsed,
                 "Здравствуйте! Это клиника «Ильфа». Вы были у нас на приёме. "
                 "Если хотите записаться на повторный визит, мы поможем подобрать удобное время."))
-        if signals:
+        if invitation:
+            candidates.append(Candidate(patient, invitation, tuple(signals), invitation_approved=True))
+        elif signals:
             candidates.append(Candidate(patient, signals[0], tuple(signals[1:])))
-    return sorted(candidates, key=lambda c: (c.action.rule not in INTERNAL_RULES,
+    return sorted(candidates, key=lambda c: (not c.needs_review,
         c.patient not in callbacks, RULES.index(c.action.rule), -(c.action.days - c.action.threshold), c.action.visit.id))

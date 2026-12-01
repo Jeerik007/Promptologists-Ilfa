@@ -9,9 +9,9 @@ from ilfa.generation import GenerationError, build_context, generate_draft, vali
 from ilfa.importer import read_xlsx
 from ilfa.model import Service, Visit
 from ilfa.pilot import active_members, save_pilot, save_result, summarize
-from ilfa.rules import INTERNAL_RULES, contact_queue, group_visits
+from ilfa.rules import HISTORY_REVIEW, INTERNAL_RULES, REVIEW, contact_queue, group_visits
 from ilfa.storage import import_visits, read_visits
-from ilfa.workflow import blocked_reason, load_state, patient_ref, record_contact, save_patient
+from ilfa.workflow import blocked_reason, confirm_review, load_state, patient_ref, record_contact, review_decisions, save_patient
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
@@ -45,6 +45,40 @@ class ReleaseWorkflowTests(unittest.TestCase):
         after, = contact_queue(groups, now, 90, history_review=True, closed_reviews={"A": {2}})
         self.assertIn(initial.action.rule, INTERNAL_RULES)
         self.assertEqual((initial.action.visit.id, after.action.visit.id), (2, 1))
+
+    def test_review_approval_keeps_the_same_visit_until_contact(self):
+        today = date.today()
+        for rule in (REVIEW, HISTORY_REVIEW):
+            with self.subTest(rule=rule), TemporaryDirectory() as folder:
+                path = Path(folder) / "workflow.json"
+                history = [Visit(1, today - timedelta(days=70), "A", [Service("Временная пломба", None)])]
+                if rule == HISTORY_REVIEW:
+                    history.append(Visit(2, today - timedelta(days=5), "A", [Service("Осмотр", None)]))
+                groups = group_visits(history)
+                pending, = contact_queue(groups, today, 90, history_review=True)
+                self.assertEqual(pending.action.rule, rule)
+                self.assertTrue(pending.needs_review)
+                with self.assertRaises(GenerationError):
+                    build_context(pending)
+
+                confirm_review("A", 1, "Этап завершён", "", today, path, rule=rule)
+                closed, approvals = review_decisions(load_state(path), "A", history, today)
+                self.assertEqual((closed, approvals), ({1}, {}))
+                self.assertEqual(contact_queue(groups, today, 90, history_review=True, closed_reviews={"A": closed}), [])
+
+                confirm_review("A", 1, "Приглашение уместно", "", today, path, rule=rule)
+                closed, approvals = review_decisions(load_state(path), "A", history, today)
+                invited, = contact_queue(groups, today, 90, history_review=True,
+                                         closed_reviews={"A": closed}, approved_reviews={"A": approvals})
+                self.assertEqual((invited.action.visit.id, invited.action.rule), (1, rule))
+                self.assertTrue(invited.invitation_approved)
+                self.assertFalse(invited.needs_review)
+                self.assertIn("следующий визит", build_context(invited)["purpose"])
+
+                save_patient("A", "Можно связаться", path=path)
+                record_contact("A", today, "Связались", "Мессенджер", "Администратор", None,
+                               as_of=today, path=path, cooldown=30)
+                self.assertEqual(review_decisions(load_state(path), "A", history, today), ({1}, {}))
 
     def test_callback_holds_contact_until_scheduled_day_and_persists_owner(self):
         today = date.today()

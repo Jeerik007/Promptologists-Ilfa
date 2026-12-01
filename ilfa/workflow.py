@@ -8,6 +8,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 
+from ilfa.rules import INTERNAL_RULES
+
 DEFAULT_PATH = Path(os.getenv("ILFA_WORKFLOW",Path(__file__).resolve().parents[1]/"data"/"workflow.json"))
 STATUSES = ("Не проверено", "Можно связаться", "Уже записан", "Отказ от контакта", "Пауза")
 CONTACT_OUTCOMES = {
@@ -139,12 +141,47 @@ def record_contact(patient, day, outcome, channel, owner, next_action, *, as_of,
             record.update({"status": status, "contacted_on": item["date"]})
 
 
-def confirm_review(patient, visit_id, outcome, note, as_of, path=DEFAULT_PATH):
+def confirm_review(patient, visit_id, outcome, note, as_of, path=DEFAULT_PATH, *, rule=None):
     if outcome not in {"Этап завершён", "Приглашение уместно"}:
         raise ValueError("Укажите результат сверки")
     with edit_workflow(path) as state:
-        reviews = state.setdefault("reviews", {}).setdefault(patient_ref(patient), {})
-        reviews[str(visit_id)] = {"outcome": outcome, "note": note.strip(), "date": as_of.isoformat()}
+        ref = patient_ref(patient)
+        reviews = state.setdefault("reviews", {}).setdefault(ref, {})
+        reviews[str(visit_id)] = {
+            "outcome": outcome, "note": note.strip(), "date": as_of.isoformat(), "rule": rule,
+            "contact_count": len(state.get("contacts", {}).get(ref, ())),
+        }
+
+
+def review_decisions(state, patient, visits, as_of):
+    """Return closed reviews and invitations still pending a contact attempt."""
+    ref = patient_ref(patient)
+    closed, approved = set(), {}
+    if not visits:
+        return closed, approved
+    cutoff = as_of.isoformat()
+    latest = max(visit.day for visit in visits).isoformat()
+    contacts = state.get("contacts", {}).get(ref, ())
+    reviews = state.get("reviews", {}).get(ref, {})
+    for visit in visits:
+        review = reviews.get(str(visit.id))
+        if not review or review["date"] > cutoff:
+            continue
+        closed.add(visit.id)
+        if review["outcome"] != "Приглашение уместно" or review["date"] < latest:
+            continue
+        count = review.get("contact_count")
+        later = contacts[count:] if isinstance(count, int) else [
+            item for item in contacts if item["date"] >= review["date"]
+        ]
+        later = [item for item in later if item["date"] <= cutoff]
+        if later:
+            attempt = later[-1]
+            if attempt["outcome"] not in {"Попросил перезвонить", "Не удалось связаться"} or not attempt.get("next_action"):
+                continue
+        rule = review.get("rule")
+        approved[visit.id] = rule if rule in INTERNAL_RULES else None
+    return closed, approved
 
 
 def save_draft(patient, rule, text, provider, model, channel, prompt_version, path=DEFAULT_PATH):
