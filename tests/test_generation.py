@@ -111,6 +111,48 @@ class GenerationTests(unittest.TestCase):
         for secret in ("Секретная","Фамилия","773","99000","Уникальная","2025-01-01"):
             self.assertNotIn(secret,payload)
 
+    def test_contact_reason_reaches_gigachat_with_selected_draft_conditions(self):
+        reason = "Договорились вернуться к подбору времени после отпуска"
+        message = "Клиника «Ильфа». После отпуска можем подобрать время визита утром. Напишите здесь, когда вам удобно."
+
+        def transport(url, headers, body):
+            payload = json.loads(body)
+            instructions, request = (item["content"] for item in payload["messages"])
+            context = json.loads(request)
+            self.assertIn("сделай указанный там повод основой сообщения", instructions)
+            self.assertEqual(context["contact_reason"], reason)
+            self.assertEqual(context["visit_window"], "утром")
+            self.assertEqual(context["reply_preference"], "Продолжить в переписке")
+            self.assertEqual(context["tone"], "Тёплый")
+            self.assertNotIn("Секретная Фамилия", request)
+            return {"choices": [{"finish_reason": "stop", "message": {"content": message}}]}
+
+        result = generate_draft(
+            candidate(), client=GigaChatClient(access_token="test", transport=transport), verified=True,
+            contact_reason=f" {reason} ", tone="Тёплый", window="Утро", reply="Продолжить в переписке",
+        )
+        self.assertEqual((result.provider, result.text), ("GigaChat", message))
+
+    def test_invalid_contact_reason_does_not_reach_provider(self):
+        def transport(*args):
+            self.fail("An invalid contact reason reached the provider")
+
+        client = GigaChatClient(access_token="test", transport=transport)
+        for reason in ("Секретная Фамилия просит напомнить", "Позвонить +7 (900) 000-00-00", "а" * 301):
+            with self.subTest(reason=reason), self.assertRaises(GenerationError):
+                generate_draft(candidate(), client=client, verified=True, contact_reason=reason)
+
+    def test_fallback_does_not_copy_free_text_contact_reason(self):
+        def offline(*args):
+            raise GenerationError("Сеть недоступна")
+
+        client = GigaChatClient(access_token="test", transport=offline)
+        default = generate_draft(candidate(), client=client, verified=True)
+        with_reason = generate_draft(candidate(), client=client, verified=True, contact_reason="После отпуска")
+        self.assertEqual(default, with_reason)
+        self.assertEqual(with_reason.provider, "Шаблон")
+        self.assertNotIn("contact_reason", build_context(candidate(), contact_reason="  "))
+
     def test_internal_checks_and_unverified_contacts_never_reach_provider(self):
         with self.assertRaises(GenerationError): generate_draft(candidate(),verified=False)
         with self.assertRaises(GenerationError): build_context(candidate(REVIEW))
