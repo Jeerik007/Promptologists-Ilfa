@@ -8,7 +8,7 @@ import streamlit as st
 
 from ilfa.generation import (
     GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
-    contact_name, generate_draft, generate_review, validate_personalized_message,
+    contact_name, edit_review_note, generate_draft, validate_personalized_message,
     CONTACT_SITUATIONS, REPLY_OPTIONS, VISIT_WINDOWS,
 )
 from ilfa.rules import RULES
@@ -174,28 +174,52 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             st.caption(signal.message)
             st.info("Если по итогам сверки нужен следующий визит, выберите «Приглашение уместно». В этой карточке откроется подготовка сообщения пациенту.")
             review_key = f"review-note-{ref}-{signal.visit.id}"
+            suggestion_key = f"{review_key}-suggestion"
             try:
                 review_client = configured_gigachat_client()
                 has_review_ai = review_client.configured
             except GenerationError as exc:
                 st.error(str(exc))
                 review_client, has_review_ai = None, False
-            note_label = "Подготовить заметку с GigaChat" if has_review_ai else "Подставить шаблон заметки"
-            if st.button(note_label, key=f"review-ai-{ref}-{signal.visit.id}"):
-                with st.spinner("Готовлю заметку…"):
-                    generated = generate_review(candidate, review_client)
-                st.session_state[review_key] = generated.text
-                if generated.fallback_reason:
-                    st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
-            if not has_review_ai:
-                st.caption("Для заметки GigaChat настройте ключ подключения.")
-            with st.form(f"review-{ref}-{signal.visit.id}"):
+            def apply_suggestion():
+                source, edited = st.session_state.pop(suggestion_key)
+                if st.session_state[review_key] == source:
+                    st.session_state[review_key] = edited
+                else:
+                    st.session_state.action_feedback = "Заметка уже изменилась. Запросите новую редакцию."
+
+            with st.form(f"review-{ref}-{signal.visit.id}", enter_to_submit=False):
                 outcome = st.selectbox("Результат сверки", ("Приглашение уместно", "Этап завершён"), index=None,
                                        placeholder="Выберите после сверки")
-                note = st.text_area("Заметка для сотрудника", max_chars=500, height=78, key=review_key)
-                if st.form_submit_button("Завершить сверку", type="primary"):
+                note = st.text_area("Заметка для сотрудника", max_chars=500, height=100, key=review_key)
+                st.caption("Для редактирования ГигаЧат получит текст заметки. Уберите из неё ФИО, контакты и другие данные пациента.")
+                edit = st.form_submit_button(
+                    "Отредактировать с GigaChat", disabled=not has_review_ai,
+                    help=None if has_review_ai else "Для редактирования подключите GigaChat.",
+                )
+                suggestion = st.session_state.get(suggestion_key)
+                if suggestion and suggestion[0] == note:
+                    st.markdown("**Предложенная редакция**")
+                    st.text(suggestion[1])
+                    st.form_submit_button("Применить редакцию", on_click=apply_suggestion)
+                finish = st.form_submit_button("Завершить сверку", type="primary")
+                if edit:
+                    st.session_state.pop(suggestion_key, None)
+                    try:
+                        with st.spinner("Редактирую заметку…"):
+                            edited = edit_review_note(candidate, note, review_client)
+                    except GenerationError as exc:
+                        st.warning(f"Заметка не изменена. {exc}")
+                    else:
+                        if edited == note.strip():
+                            st.info("ГигаЧат не предложил изменений.")
+                        else:
+                            st.session_state[suggestion_key] = (note, edited)
+                            st.rerun()
+                if finish:
                     try:
                         confirm_review(patient, signal.visit.id, outcome, note, today, path=workflow_path, rule=signal.rule)
+                        st.session_state.pop(suggestion_key, None)
                         st.session_state.action_feedback = (
                             "Приглашение подтверждено. После проверки контакта можно подготовить черновик ниже."
                             if outcome == "Приглашение уместно" else "Этап закрыт. Показано следующее основание, если оно есть."

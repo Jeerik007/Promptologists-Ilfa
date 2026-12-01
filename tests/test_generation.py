@@ -5,7 +5,9 @@ from datetime import date
 from decimal import Decimal
 from urllib.error import HTTPError
 
-from ilfa.generation import GigaChatClient, GenerationError, build_context, contact_name, generate_draft, validate_message
+from ilfa.generation import (
+    GigaChatClient, GenerationError, build_context, contact_name, edit_review_note, generate_draft, validate_message,
+)
 from ilfa.model import Service, Visit
 from ilfa.rules import Candidate, Signal, RETURN, REVIEW
 
@@ -19,6 +21,32 @@ SAFE="Здравствуйте! Это клиника «Ильфа». Подоб
 
 
 class GenerationTests(unittest.TestCase):
+    def test_edit_review_note_sends_only_entered_note_and_preserves_numbers(self):
+        source = "пациент пока не решил перезвонить 10.12"
+        edited = "Пациент пока не принял решение. Перезвонить 10.12."
+        requests = []
+
+        def transport(url, headers, body):
+            payload = json.loads(body)
+            requests.append(json.loads(payload["messages"][1]["content"]))
+            text = edited.replace("10.12", "12.12") if len(requests) == 1 else edited
+            return {"choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+
+        client = GigaChatClient(access_token="test", transport=transport)
+        self.assertEqual(edit_review_note(candidate(REVIEW), source, client), edited)
+        self.assertEqual(requests[0], {"task": "edit_review_note", "note": source, "max_chars": 500})
+        self.assertEqual(requests[1]["note"], source)
+        self.assertNotIn("12.12", str(requests[1]))
+
+    def test_edit_review_note_blocks_known_identifiers_before_sending(self):
+        def transport(*args):
+            self.fail("A note with identifying data reached the provider")
+
+        client = GigaChatClient(access_token="test", transport=transport)
+        for note in ("", "Пациент Секретная Фамилия", "Телефон +7 (900) 000-00-00", "Карта № 123"):
+            with self.subTest(note=note), self.assertRaises(GenerationError):
+                edit_review_note(candidate(REVIEW), note, client)
+
     def test_completed_review_accepts_plain_text_and_legacy_json_without_a_placeholder_greeting(self):
         reviewed = replace(candidate(REVIEW), invitation_approved=True)
         reviewed = replace(reviewed, action=replace(reviewed.action, visit=replace(
