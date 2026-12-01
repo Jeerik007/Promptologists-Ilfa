@@ -8,12 +8,13 @@ import streamlit as st
 
 from ilfa.analysis import analyze
 from ilfa.demo import DEMO_DATE, demo_visits
+from ilfa.importer import read_uploaded_visits, read_xls_batch
 from ilfa.pilot import active_members
 from ilfa.rules import (
     CALIBRATION_WINDOW, DEFAULT_IMPLANT_DAYS, DEFAULT_REVIEW_DAYS, RULES,
     calibration, contact_queue, group_visits,
 )
-from ilfa.storage import DB_PATH, read_visits
+from ilfa.storage import DB_PATH, import_visits, read_visits
 from ilfa.ui_format import day_label, money, number, rub
 from ilfa.views_economics import economy_view
 from ilfa.views_pilot import pilot_view
@@ -22,8 +23,44 @@ from ilfa.generation import patient_name
 from ilfa.workflow import blocked_reason, contact_record, load_state, patient_ref, review_decisions
 
 
+CLINIC_SOURCE = "Выгрузка клиники"
+
 st.set_page_config(page_title="Ильфа · Возврат пациентов", page_icon="✚", layout="wide")
 st.html(Path(__file__).resolve().parent / "ilfa" / "interface.css")
+
+
+def import_view():
+    with st.expander("Импорт визитов"):
+        method = st.radio("Источник импорта", ("Файлы", "Путь к папке"), horizontal=True)
+        if method == "Файлы":
+            files = st.file_uploader(
+                "Файлы выгрузки", type=["xlsx", "xls", "zip"], accept_multiple_files=True,
+            )
+            st.caption("Один XLSX, карточки XLS или ZIP с карточками.")
+            can_import = bool(files)
+        else:
+            folder_path = st.text_input("Путь к папке с XLS", placeholder=r"C:\Выгрузки\Приёмы").strip().strip('"')
+            st.caption("Подпапки тоже будут проверены. Укажите путь на компьютере, где запущено приложение.")
+            can_import = bool(folder_path)
+
+        if st.button("Импортировать визиты", type="primary", disabled=not can_import):
+            try:
+                with st.spinner("Читаю карточки и обновляю базу…"):
+                    if method == "Файлы":
+                        imported = read_uploaded_visits([(file.name, file) for file in files])
+                    else:
+                        folder = Path(folder_path).expanduser()
+                        if not folder.is_dir():
+                            raise ValueError("Папка не найдена. Проверьте путь к папке с XLS.")
+                        imported = read_xls_batch([folder])
+                    added, known = import_visits(DB_PATH, imported)
+            except (ValueError, OSError, duckdb.Error) as exc:
+                st.error(f"Импорт не выполнен. {exc}")
+            else:
+                st.session_state["ilfa-data-source"] = CLINIC_SOURCE
+                if added:
+                    st.session_state.pop(f"date-{CLINIC_SOURCE}", None)
+                st.success(f"Новых визитов: {added}. Уже были в базе: {known}.")
 
 
 def analytics_view(visits, groups, aliases, metrics, observation_end, gaps, eligible, calibrated,
@@ -98,8 +135,6 @@ def analytics_view(visits, groups, aliases, metrics, observation_end, gaps, elig
         st.caption("Данных для оценки пока мало. В настройках используется стартовое значение 90 дней.")
 
 
-has_database = DB_PATH.is_file()
-data_options = ("Выгрузка клиники", "Демо") if has_database else ("Демо",)
 with st.sidebar:
     st.html("""
 <div class="ilfa-wordmark">
@@ -110,7 +145,10 @@ with st.sidebar:
     page = st.radio("Разделы", ("Очередь", "Экономика", "Аналитика", "Пилот"), key="ilfa_nav")
     st.divider()
     st.subheader("Данные и отбор")
-    source = st.radio("Данные", data_options, horizontal=has_database)
+    import_view()
+    has_database = DB_PATH.is_file()
+    data_options = (CLINIC_SOURCE, "Демо") if has_database else ("Демо",)
+    source = st.radio("Данные", data_options, horizontal=has_database, key="ilfa-data-source")
 demo = source == "Демо"
 if demo:
     all_visits = demo_visits()
@@ -122,7 +160,7 @@ else:
         st.stop()
 
 if not all_visits:
-    st.info("Загрузите карточки визитов по инструкции в README.")
+    st.info("Загрузите карточки визитов через «Импорт визитов» в боковой панели.")
     st.stop()
 
 first_day, last_day = min(v.day for v in all_visits), max(v.day for v in all_visits)
@@ -159,7 +197,6 @@ with st.sidebar:
     if not demo:
         identified = sum(visit.patient_id is not None for visit in all_visits)
         st.caption(f"Карточек с ID пациента · {identified} из {len(all_visits)}")
-    st.caption("Выгрузку можно обновить локальным импортом из Excel.")
 
 PAGES = {
     "Очередь": ("С кем связаться?", "Проверьте причину отбора и выберите следующее действие."),

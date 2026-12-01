@@ -1,10 +1,19 @@
 import argparse
 import re
+from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
+from struct import error as StructError
+from typing import BinaryIO
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile, ZipFile
+from zlib import error as ZlibError
 
+import xlrd
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
+from xlrd.compdoc import CompDocError
 
 from ilfa.model import Service, Visit
 
@@ -81,16 +90,23 @@ def service_line(name, total, quantity=None) -> Service | None:
     return None
 
 
-def read_xlsx(path: Path) -> list[Visit]:
+def read_xlsx(source: Path | BinaryIO, *, name: str | None = None) -> list[Visit]:
     fields = ("№", "Дата визита", "Фамилия", "Имя", "Наименование", "Сумма")
     visits = {}
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    name = name or getattr(source, "name", "XLSX")
     try:
-        rows = workbook.active.values
+        workbook = load_workbook(source, read_only=True, data_only=True)
+    except (BadZipFile, InvalidFileException, KeyError, OSError, ParseError, ValueError, ZlibError) as exc:
+        raise ValueError(f"{name}: не удалось прочитать сводный XLSX. {exc}") from exc
+    try:
+        sheet = workbook.active
+        if sheet is None:
+            raise ValueError(f"{name}: нет листа для импорта")
+        rows = sheet.values
         header = next(rows, ())
         columns = [clean(v) for v in header]
         if missing := set(fields).difference(columns):
-            raise ValueError(f"Отсутствуют поля: {', '.join(sorted(missing))}")
+            raise ValueError(f"{name}: отсутствуют поля {', '.join(sorted(missing))}")
         indexes = [columns.index(field) for field in fields]
         quantity_index = columns.index("Количество") if "Количество" in columns else None
         id_index = next((i for i, name in enumerate(columns) if name.casefold() in PATIENT_ID_HEADERS), None)
@@ -110,73 +126,125 @@ def read_xlsx(path: Path) -> list[Visit]:
                 if line := service_line(name, total, row[quantity_index] if quantity_index is not None else None):
                     visit.services.append(line)
             except (ValueError, InvalidOperation) as exc:
-                raise ValueError(f"{path.name}, строка {row_number}: {exc}") from exc
+                raise ValueError(f"{name}, строка {row_number}: {exc}") from exc
+    except (BadZipFile, KeyError, OSError, ParseError, ZlibError) as exc:
+        raise ValueError(f"{name}: не удалось прочитать строки XLSX. {exc}") from exc
     finally:
         workbook.close()
     return list(visits.values())
 
 
-def read_xls(path: Path) -> Visit:
-    import xlrd
-    with xlrd.open_workbook(path, on_demand=True) as workbook:
-        sheet = workbook.sheet_by_index(0)
-        metadata = {}
-        header = None
-        for i in range(sheet.nrows):
-            values = sheet.row_values(i)
-            title = clean(values[0]).casefold().rstrip(":")
-            if title == "наименование":
-                header = i
-                break
-            if len(values) > 1:
-                metadata[title] = sheet.cell(i, 1)
-        if header is None:
-            raise ValueError("Не найдена таблица услуг")
-        columns = [clean(v).casefold() for v in sheet.row_values(header)]
-        if "сумма" not in columns:
-            raise ValueError("В таблице услуг отсутствует колонка «Сумма»")
-        total_index = columns.index("сумма")
-        quantity_index = columns.index("количество") if "количество" in columns else None
-        fields = {"№", "дата визита", "фамилия", "имя"}
-        if missing := fields.difference(metadata):
-            raise ValueError(f"Не заполнена карточка: {', '.join(sorted(missing))}")
-        number = visit_number(metadata["№"].value)
-        filename = VISIT_FILENAME.fullmatch(path.name)
-        if filename and int(filename[1]) != number:
-            raise ValueError("Номер файла отличается от номера карточки")
-        date_cell = metadata["дата визита"]
-        value = date_cell.value
-        if date_cell.ctype == xlrd.XL_CELL_DATE:
-            value = xlrd.xldate_as_datetime(value, workbook.datemode)
-        patient = patient_key(metadata["фамилия"].value, metadata["имя"].value)
-        id_cell = next((cell for field, cell in metadata.items() if field in PATIENT_ID_HEADERS), None)
-        visit = Visit(number, parse_day(value), patient,
-                      patient_id=patient_identifier(id_cell.value) if id_cell else None)
-        for i in range(header + 1, sheet.nrows):
-            name = sheet.cell_value(i, 0)
-            if clean(name).casefold().rstrip(":") in {"итого", "всего", "итого к оплате"}:
-                continue
-            if line := service_line(name, sheet.cell_value(i, total_index),
-                                    sheet.cell_value(i, quantity_index) if quantity_index is not None else None):
-                visit.services.append(line)
+def read_xls(source: Path | BinaryIO, *, name: str | None = None) -> Visit:
+    name = name or getattr(source, "name", "XLS")
+    try:
+        options = {"filename": source} if isinstance(source, Path) else {"file_contents": source.read()}
+        with xlrd.open_workbook(**options, on_demand=True) as workbook:
+            return _read_visit_sheet(workbook, name)
+    except (ValueError, KeyError, IndexError, OSError, InvalidOperation, StructError,
+            xlrd.XLRDError, CompDocError) as exc:
+        raise ValueError(f"{name}: {exc}") from exc
+
+
+def _read_visit_sheet(workbook, name: str) -> Visit:
+    sheet = workbook.sheet_by_index(0)
+    metadata = {}
+    header = None
+    for i in range(sheet.nrows):
+        title = clean(sheet.cell_value(i, 0)).casefold().rstrip(":").rstrip()
+        if title.startswith("наименов"):
+            header = i
+            break
+        if title and sheet.ncols > 1:
+            metadata[title] = sheet.cell(i, 1)
+
+    fields = {"№", "дата визита", "фамилия", "имя"}
+    if missing := fields.difference(metadata):
+        raise ValueError(f"Не заполнена карточка: {', '.join(sorted(missing))}")
+    number = visit_number(metadata["№"].value)
+    filename = VISIT_FILENAME.fullmatch(PurePosixPath(name.replace("\\", "/")).name)
+    if filename and int(filename[1]) != number:
+        raise ValueError("Номер файла отличается от номера карточки")
+    date_cell = metadata["дата визита"]
+    value = date_cell.value
+    if date_cell.ctype == xlrd.XL_CELL_DATE:
+        value = xlrd.xldate_as_datetime(value, workbook.datemode)
+    patient = patient_key(metadata["фамилия"].value, metadata["имя"].value)
+    id_cell = next((cell for field, cell in metadata.items() if field in PATIENT_ID_HEADERS), None)
+    visit = Visit(number, parse_day(value), patient,
+                  patient_id=patient_identifier(id_cell.value) if id_cell else None)
+    if header is None:
         return visit
+
+    columns = [clean(v).casefold() for v in sheet.row_values(header)]
+    if "сумма" not in columns:
+        raise ValueError("В таблице услуг отсутствует колонка «Сумма»")
+    total_index = columns.index("сумма")
+    quantity_index = columns.index("количество") if "количество" in columns else None
+    for i in range(header + 1, sheet.nrows):
+        name = sheet.cell_value(i, 0)
+        if clean(name).casefold().rstrip(":") in {"итого", "всего", "итого к оплате"}:
+            continue
+        if line := service_line(name, sheet.cell_value(i, total_index),
+                                sheet.cell_value(i, quantity_index) if quantity_index is not None else None):
+            visit.services.append(line)
+    return visit
 
 
 def read_xls_batch(paths: list[Path]) -> list[Visit]:
-    import xlrd
-    files = sorted({child for path in paths for child in (
-        list(path.rglob("*.xls")) if path.is_dir() else [path]
-    )})
+    files = set()
+    for path in paths:
+        if path.is_dir():
+            files.update(file for file in path.rglob("*") if _is_xls_card(file) and file.is_file())
+        else:
+            files.add(path)
     if not files:
         raise ValueError("В указанной папке нет файлов .xls")
     visits = []
-    for path in files:
-        try:
-            if path.suffix.lower() != ".xls":
-                raise ValueError("Ожидается файл .xls")
-            visits.append(read_xls(path))
-        except (ValueError, KeyError, IndexError, OSError, InvalidOperation, xlrd.XLRDError) as exc:
-            raise ValueError(f"{path.name}: {exc}") from exc
+    for path in sorted(files):
+        if path.suffix.lower() != ".xls":
+            raise ValueError(f"{path.name}: ожидается файл .xls")
+        visits.append(read_xls(path))
+    return visits
+
+
+def _is_xls_card(path: PurePath) -> bool:
+    return path.suffix.lower() == ".xls" and not path.name.startswith(("~$", "._"))
+
+
+def _read_xls_archive(source: BinaryIO, name: str) -> list[Visit]:
+    try:
+        with ZipFile(source) as archive:
+            visits = []
+            for entry in archive.infolist():
+                member_path = PurePosixPath(entry.filename)
+                if entry.is_dir() or not _is_xls_card(member_path):
+                    continue
+                with archive.open(entry) as card:
+                    visits.append(read_xls(card, name=f"{name}/{entry.filename}"))
+            if not visits:
+                raise ValueError(f"{name}: в архиве нет карточек XLS")
+            return visits
+    except (BadZipFile, EOFError, OSError, RuntimeError, ZlibError) as exc:
+        raise ValueError(f"{name}: не удалось прочитать ZIP. {exc}") from exc
+
+
+def read_uploaded_visits(files: Sequence[tuple[str, BinaryIO]]) -> list[Visit]:
+    if not files:
+        raise ValueError("Выберите файлы для импорта")
+    suffixes = [PurePosixPath(name).suffix.lower() for name, _ in files]
+    if len(files) == 1 and suffixes[0] in {".xlsx", ".zip"}:
+        name, source = files[0]
+        source.seek(0)
+        visits = read_xlsx(source, name=name) if suffixes[0] == ".xlsx" else _read_xls_archive(source, name)
+    elif all(suffix == ".xls" for suffix in suffixes):
+        visits = []
+        for name, source in files:
+            source.seek(0)
+            visits.append(read_xls(source, name=name))
+    else:
+        raise ValueError("Выберите один XLSX, один ZIP с карточками или несколько файлов XLS")
+    if not visits:
+        raise ValueError("В выбранном файле нет карточек визитов")
     return visits
 
 
