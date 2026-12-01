@@ -21,13 +21,22 @@ from urllib.request import Request, urlopen
 
 from ilfa.rules import HISTORY_REVIEW, HYGIENE, IMPLANT, INTERNAL_RULES, ORTHO, REGULAR, RETURN, REVIEW
 
-PROMPT_VERSION = "ilfa-contact-v9"
+PROMPT_VERSION = "ilfa-contact-v10"
 LIMITS = {"Мессенджер": 450, "SMS": 160}
 TONES = ("Нейтральный", "Тёплый", "Краткий")
 REPLY_OPTIONS = ("Не указано", "Продолжить в переписке", "Согласовать звонок")
 VISIT_WINDOWS = ("Не указано", "Утро", "Вторая половина дня")
 WINDOW_TEXT = {"Утро": "утром", "Вторая половина дня": "во второй половине дня"}
 CONTACT_SITUATIONS = ("Обычное приглашение", "Пациент попросил напомнить", "Пациент пока не решил")
+CLINIC_GREETING = "Здравствуйте! Это клиника «Ильфа»."
+SHORT_CLINIC_GREETING = "Добрый день! Клиника «Ильфа»."
+CLINIC_NAME = re.compile(r"\bильфа\b", re.I)
+SALUTATION = re.compile(r"^(?:Здравствуйте|Добрый день|Доброе утро|Добрый вечер)\b[!,.]?\s*", re.I)
+UNVERIFIED_CLINIC = re.compile(
+    r"^(?:(?:это|вас приветствует|вам пишет)\s+)?(?:стоматологическ\w*\s+)?(?:клиник\w*|стоматологи[яиюе])\b"
+    r"|\b(?:клиник\w*|стоматологи[яиюе])\s+[«\"„“]",
+    re.I,
+)
 CONTROL_VISIT_PURPOSE = "предложить согласовать контрольный визит"
 PREVENTIVE_VISIT_PURPOSE = "предложить согласовать повторный профилактический визит"
 NEXT_VISIT_PURPOSE = "предложить согласовать следующий визит по подтверждённому плану"
@@ -111,7 +120,7 @@ def fallback_text(context):
     }
     visit = visit_types.get(purpose, "повторного визита")
     if any(field in context for field in ("reply_preference", "visit_window", "situation")):
-        greeting = "Добрый день! Клиника «Ильфа»." if context["tone"] == "Краткий" else "Здравствуйте! Это клиника «Ильфа»."
+        greeting = SHORT_CLINIC_GREETING if context["tone"] == "Краткий" else CLINIC_GREETING
         window = f" {context['visit_window']}" if "visit_window" in context else ""
         verb = "Поможем" if context["tone"] != "Тёплый" else "Будем рады помочь"
         if context.get("situation") == CONTACT_SITUATIONS[1]:
@@ -128,11 +137,11 @@ def fallback_text(context):
             action = "Согласуем запись?"
         return validate_message(f"{greeting} {offer} {action}", context)
     if context["tone"] == "Краткий":
-        text = f"Добрый день! Клиника «Ильфа». Подобрать время для {visit}?"
+        text = f"{SHORT_CLINIC_GREETING} Подобрать время для {visit}?"
     elif context["tone"] == "Тёплый":
-        text = f"Здравствуйте! Это клиника «Ильфа». Если вам удобно, с радостью подберём время для {visit}."
+        text = f"{CLINIC_GREETING} Если вам удобно, с радостью подберём время для {visit}."
     else:
-        text = f"Здравствуйте! Это клиника «Ильфа». Поможем подобрать удобное время для {visit}. Хотите согласовать запись?"
+        text = f"{CLINIC_GREETING} Поможем подобрать удобное время для {visit}. Хотите согласовать запись?"
     return validate_message(text, context)
 
 
@@ -146,8 +155,10 @@ def validate_message(text, context):
         raise GenerationError("В сообщении должно быть не более одного вопроса")
     if any(unicodedata.category(char) in {"Cc", "Cf"} for char in text) or FORBIDDEN.search(text):
         raise GenerationError("В тексте есть запрещённые сведения или обещания")
-    if not re.search(r"\bильфа\b", text, re.I) or not re.search(r"визит|при[её]м|запис",text,re.I):
-        raise GenerationError("Не указаны клиника или цель сообщения")
+    if not CLINIC_NAME.search(text):
+        raise GenerationError("В тексте не указано название клиники «Ильфа»")
+    if not re.search(r"визит|при[её]м|запис", text, re.I):
+        raise GenerationError("В тексте не указана цель приглашения")
     window = context.get("visit_window")
     folded = text.casefold()
     reason_requirement = VISIT_WORDING.get(context.get("purpose"))
@@ -188,13 +199,25 @@ def personalize_message(text, name, context):
     text = validate_message(text, context)
     if name:
         greeting = f"Здравствуйте, {name}! "
-        if re.match(r"^(Здравствуйте|Добрый день)\b", text, re.I):
-            text = re.sub(r"^(Здравствуйте|Добрый день)[!,.]?\s*", lambda _: greeting, text, count=1, flags=re.I)
+        if SALUTATION.match(text):
+            text = SALUTATION.sub(lambda _: greeting, text, count=1)
         else:
             text = greeting + text
     if len(text) > context["max_chars"]:
         raise GenerationError("Сообщение с именем и фамилией превышает ограничение канала")
     return text
+
+
+def complete_ai_message(text, name, context, greeting):
+    if not isinstance(text, str) or not text.strip():
+        raise GenerationError("Модель вернула пустой текст")
+    text = " ".join(unicodedata.normalize("NFKC", text).split())
+    if not CLINIC_NAME.search(text):
+        body = SALUTATION.sub("", text, count=1)
+        if UNVERIFIED_CLINIC.search(body):
+            raise GenerationError("В ответе ГигаЧата не удалось подтвердить название клиники")
+        text = f"{greeting} {body}"
+    return personalize_message(text, name, context)
 
 
 def validate_personalized_message(text, name, context):
@@ -359,7 +382,8 @@ class GigaChatClient:
     def generate(self, context):
         system = (
             "Ты пишешь короткий черновик сообщения администратора стоматологической клиники. "
-            "Опирайся на selection_reason и purpose. Представь клинику и предложи одно следующее действие. "
+            "Опирайся на selection_reason и purpose. Напиши основную часть сообщения без приветствия и названия клиники. "
+            "Явно пригласи на визит и предложи одно следующее действие. "
             "Назови вид визита, если цель указывает контрольный, плановый, профилактический или следующий визит. "
             "После первого обращения предложи помощь с подбором времени. "
             "Постоянному пациенту предложи вернуться без упоминания длительности перерыва. "
@@ -369,8 +393,7 @@ class GigaChatClient:
             "Если пациент попросил напомнить, начни с напоминания. Если пока не решил, дай возможность отложить решение "
             "и предложи один необязывающий следующий шаг. Не приписывай пациенту причины сомнений. "
             "Упоминай прошлую переписку, просьбу напомнить или решение пациента, только если это подтверждает situation. "
-            "Если alternative равно true, предложи другую композицию: представь клинику, "
-            "затем объедини повод и следующий шаг в одну естественную фразу. "
+            "Если alternative равно true, предложи другую композицию, объединив повод и следующий шаг в одну фразу. "
             "При напоминании сохрани ссылку на просьбу, а при сомнении оставь пациенту возможность отложить решение. "
             "Собери сообщение вокруг ситуации, а не вокруг списка параметров. "
             "Не добавляй имён, чисел, дат, врачей, услуг, диагнозов, сведений о лечении, цен, скидок, "
@@ -443,16 +466,15 @@ def generate_draft(candidate, channel="Мессенджер", tone="Нейтра
     if not verified:
         raise GenerationError("Сначала подтвердите возможность контакта, актуальность плана и получателя")
     context = build_context(candidate, channel, tone, reply=reply, window=window, situation=situation)
-    # Account for the local greeting without sending a name or its length.
-    ai_context = dict(context)
-    if name:
-        ai_context["max_chars"] = LIMITS[channel] - 25
+    greeting = SHORT_CLINIC_GREETING if tone == "Краткий" else CLINIC_GREETING
+    # Reserve room for the local introduction without sending the patient's name.
+    ai_context = {**context, "max_chars": LIMITS[channel] - len(greeting) - 1 - (25 if name else 0)}
     if alternative_to:
         ai_context["alternative"] = True
     previous_words = re.findall(r"\w+", alternative_to.casefold())
 
     def validate(text):
-        message = personalize_message(text, name, context)
+        message = complete_ai_message(text, name, context, greeting)
         if previous_words:
             current = re.findall(r"\w+", message.casefold())
             if SequenceMatcher(None, previous_words, current).ratio() >= 0.88:
@@ -463,10 +485,11 @@ def generate_draft(candidate, channel="Мессенджер", tone="Нейтра
         client = client or GigaChatClient()
         if not client.configured:
             raise GenerationError("Ключ GigaChat не настроен")
+        visit_label = VISIT_WORDING.get(context["purpose"], (None, "визит"))[1]
         text = validated_draft(
             client, ai_context, validate,
-            "Верни только текст сообщения. Сохрани цель и условия контакта. "
-            "Назови вид визита, если он указан, и не добавляй медицинских подробностей.",
+            f"Явно предложи «{visit_label}» в подходящем падеже. Сохрани условия контакта, "
+            "включая указанный период визита. Верни одну формулировку без приветствия и медицинских подробностей.",
         )
         return Draft(text, "GigaChat", client.model)
     except GenerationError as exc:

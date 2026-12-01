@@ -67,6 +67,60 @@ class GenerationTests(unittest.TestCase):
                                         name=contact_name(reviewed.action.visit))
                 self.assertEqual((result.provider, result.text), ("GigaChat", message))
 
+    def test_completed_review_with_morning_and_undecided_patient_adds_clinic_locally(self):
+        reviewed = replace(candidate(REVIEW), invitation_approved=True)
+        body = "Если вам будет удобно, с радостью подберём время для следующего визита утром."
+        requests = []
+
+        def transport(url, headers, raw):
+            payload = json.loads(raw)
+            instructions, request = (item["content"] for item in payload["messages"])
+            self.assertIn("без приветствия и названия клиники", instructions)
+            requests.append(json.loads(request))
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "Доброе утро! " + body}}]}
+
+        client = GigaChatClient(access_token="test", transport=transport)
+        result = generate_draft(
+            reviewed, tone="Тёплый", window="Утро", situation="Пациент пока не решил", client=client, verified=True,
+        )
+        self.assertEqual(result.provider, "GigaChat")
+        self.assertEqual(result.text, "Здравствуйте! Это клиника «Ильфа». " + body)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["visit_window"], "утром")
+        self.assertLess(requests[0]["max_chars"], 450)
+        self.assertEqual(validate_message(result.text, build_context(
+            reviewed, tone="Тёплый", window="Утро", situation="Пациент пока не решил",
+        )), result.text)
+
+    def test_completed_review_requests_specific_visit_when_draft_is_incomplete(self):
+        reviewed = replace(candidate(REVIEW), invitation_approved=True)
+        body = "Если вам будет удобно, подберём время для следующего визита утром."
+        for invalid in (
+            "Если хотите, утром подберём удобное время.",
+            "Здравствуйте! Это клиника «Ромашка». " + body,
+        ):
+            with self.subTest(invalid=invalid):
+                requests = []
+
+                def transport(url, headers, raw):
+                    context = json.loads(json.loads(raw)["messages"][1]["content"])
+                    requests.append(context)
+                    self.assertNotIn(invalid, str(context))
+                    return {"choices": [{"finish_reason": "stop", "message": {
+                        "content": invalid if len(requests) == 1 else body,
+                    }}]}
+
+                client = GigaChatClient(access_token="test", transport=transport)
+                result = generate_draft(
+                    reviewed, tone="Тёплый", window="Утро", situation="Пациент пока не решил",
+                    client=client, verified=True,
+                )
+                self.assertEqual(result.provider, "GigaChat")
+                self.assertEqual(result.text, "Здравствуйте! Это клиника «Ильфа». " + body)
+                self.assertEqual(len(requests), 2)
+                self.assertIn("«следующий визит»", requests[1]["revision"])
+                self.assertEqual(requests[1]["visit_window"], "утром")
+
     def test_v2_uses_text_parts_in_request_and_response(self):
         def transport(url, headers, body):
             payload = json.loads(body)
