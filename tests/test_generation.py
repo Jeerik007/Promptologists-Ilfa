@@ -133,6 +133,65 @@ class GenerationTests(unittest.TestCase):
         )
         self.assertEqual((result.provider, result.text), ("GigaChat", message))
 
+    def test_clinical_checkup_reason_uses_neutral_purpose_and_retries_generic_draft(self):
+        reason = "Проверить временную пломбу"
+        rejected = "Здравствуйте! Это клиника «Ильфа». Хотите проверить временную пломбу на визите?"
+        accepted = "Здравствуйте! Это клиника «Ильфа». Подберём удобное время для контрольного визита?"
+        for invalid in (SAFE, rejected):
+            with self.subTest(message=invalid):
+                requests = []
+
+                def transport(url, headers, body):
+                    request = json.loads(body)["messages"][1]["content"]
+                    self.assertNotIn("пломб", request.casefold())
+                    context = json.loads(request)
+                    self.assertEqual(context["contact_reason"], "предложить согласовать контрольный визит")
+                    self.assertEqual(context["purpose"], context["contact_reason"])
+                    requests.append(context)
+                    text = invalid if len(requests) == 1 else accepted
+                    return {"choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+
+                client = GigaChatClient(access_token="test", transport=transport)
+                result = generate_draft(candidate(), client=client, verified=True, contact_reason=reason)
+                self.assertEqual((result.provider, result.text), ("GigaChat", accepted))
+                self.assertEqual(len(requests), 2)
+                self.assertIn("revision", requests[1])
+
+    def test_different_clinical_reasons_keep_distinct_visit_purposes(self):
+        def offline(*args):
+            raise GenerationError("Сеть недоступна")
+
+        client = GigaChatClient(access_token="test", transport=offline)
+        for reason, detail, visit in (
+            ("Проверить временную пломбу", "пломб", "контрольного визита"),
+            ("Продолжить лечение", "лечени", "следующего визита"),
+            ("Пригласить на гигиену", "гигиен", "профилактического визита"),
+            ("Обсудить варианты лечения", "лечени", "визита для консультации"),
+        ):
+            with self.subTest(reason=reason):
+                context = build_context(candidate(), contact_reason=reason)
+                self.assertEqual(context["contact_reason"], context["purpose"])
+                self.assertNotIn(detail, json.dumps(context, ensure_ascii=False))
+                result = generate_draft(candidate(), client=client, verified=True, contact_reason=reason)
+                self.assertEqual(result.provider, "Шаблон")
+                self.assertIn(visit, result.text)
+
+    def test_clinical_checkup_reason_keeps_control_visit_in_fallback_sms(self):
+        def offline(*args):
+            raise GenerationError("Сеть недоступна")
+
+        client = GigaChatClient(access_token="test", transport=offline)
+        result = generate_draft(
+            candidate(), channel="SMS", tone="Тёплый", client=client, verified=True,
+            contact_reason="Проверить временную пломбу", window="Вторая половина дня",
+            situation="Пациент попросил напомнить", reply="Продолжить в переписке",
+        )
+        self.assertEqual(result.provider, "Шаблон")
+        self.assertIn("контрольного визита", result.text)
+        self.assertIn("во второй половине дня", result.text)
+        self.assertIn("здесь", result.text)
+        self.assertLessEqual(len(result.text), 160)
+
     def test_invalid_contact_reason_does_not_reach_provider(self):
         def transport(*args):
             self.fail("An invalid contact reason reached the provider")

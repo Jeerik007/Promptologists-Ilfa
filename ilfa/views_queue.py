@@ -264,9 +264,19 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
         contact_reason = st.text_area(
             "Причина связи", key=f"contact-reason-{key}", height=80, max_chars=CONTACT_REASON_LIMIT,
             disabled=not allowed, placeholder="Например, напомнить о визите после возвращения из отпуска",
-            help="ГигаЧат учтёт этот повод в сообщении. Укажите его без ФИО, контактов и подробностей лечения.",
+            help="Укажите повод без ФИО и контактов. Медицинские подробности будут обобщены до цели визита.",
         ).strip()
-        context = build_context(candidate, channel, tone, **options)
+        reason_error = ""
+        try:
+            context = build_context(candidate, channel, tone, contact_reason=contact_reason, **options)
+        except GenerationError as exc:
+            reason_error = str(exc)
+            context = build_context(candidate, channel, tone, **options)
+            st.error(reason_error)
+        reason_for_message = context.get("contact_reason")
+        generalized_reason = reason_for_message == context["purpose"] and reason_for_message != contact_reason
+        if generalized_reason:
+            st.caption("Повод для сообщения · " + context["purpose"])
         name = contact_name(signal.visit)
         client = None
         try:
@@ -277,7 +287,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
         editor = f"editor-{key}-{channel}-{tone}-{tuple(options.values())}"
         reason_key = editor + "-generated-reason"
         label = "Создать с GigaChat" if has_ai else "Создать по шаблону"
-        if st.button(label, type="primary", disabled=not allowed, key=f"ai-{key}"):
+        if st.button(label, type="primary", disabled=not allowed or bool(reason_error), key=f"ai-{key}"):
             try:
                 with st.spinner("Готовлю черновик…"):
                     generated = generate_draft(
@@ -298,10 +308,10 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             st.caption(f"Источник · {provider}" + (f" · {model}" if model else ""))
         if source and source.fallback_reason:
             st.info(f"{source.fallback_reason}. Подставлен шаблон.")
-        if source and source.provider == "Шаблон" and contact_reason:
-            st.caption("Чтобы учесть указанную причину в шаблоне, добавьте её смысл в текст сообщения вручную.")
-        elif text and source and contact_reason != st.session_state.get(reason_key, ""):
+        if text and source and contact_reason != st.session_state.get(reason_key, ""):
             st.caption("Причина связи изменилась. Можно создать новый черновик или обновить текст вручную.")
+        elif source and source.provider == "Шаблон" and contact_reason and not generalized_reason:
+            st.caption("Чтобы учесть указанную причину в шаблоне, добавьте её смысл в текст сообщения вручную.")
         if st.button("Сохранить редакцию", disabled=not allowed or not text.strip() or len(text) > LIMITS[channel], key=f"save-draft-{key}"):
             try:
                 checked_text = validate_personalized_message(text, name, context)
@@ -323,10 +333,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                 st.caption("Сохранённых редакций пока нет.")
         with st.expander("Настройки GigaChat и данные запроса"):
             st.caption(f"Подключён GigaChat · {client.model}" if has_ai else "GigaChat без ключа · доступен шаблон.")
-            try:
-                st.json(build_context(candidate, channel, tone, contact_reason=contact_reason, **options))
-            except GenerationError as exc:
-                st.caption(str(exc))
+            if not reason_error:
                 st.json(context)
             if st.button("Проверить подключение", disabled=not has_ai, key=f"check-{key}"):
                 try:
