@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 from ilfa.rules import INTERNAL_RULES, IMPLANT, ORTHO, RETURN, HYGIENE, REGULAR
 
-PROMPT_VERSION = "ilfa-contact-v5"
+PROMPT_VERSION = "ilfa-contact-v6"
 LIMITS = {"Мессенджер": 450, "SMS": 160}
 TONES = ("Нейтральный", "Тёплый", "Краткий")
 REPLY_OPTIONS = ("Не указано", "Продолжить в переписке", "Согласовать звонок")
@@ -36,6 +36,10 @@ FORBIDDEN = re.compile(
 
 
 class GenerationError(Exception):
+    pass
+
+
+class DraftFormatError(GenerationError):
     pass
 
 
@@ -153,6 +157,13 @@ def patient_name(visit):
     return " ".join(part.title() for part in parts)
 
 
+def contact_name(visit):
+    name = patient_name(visit)
+    if any(char.isnumeric() for char in name):
+        return ""
+    return name
+
+
 def personalize_message(text, name, context):
     text = validate_message(text, context)
     if name:
@@ -192,6 +203,47 @@ def validate_review(text):
     if re.search(r"\d|https?://|www\.|@|срочн|гарант|диагноз|назнач|обязательно|необходимо\s+леч", text, re.I):
         raise GenerationError("Заметка содержит неподтверждённые сведения")
     return text
+
+
+def draft_text(response, *, v2=False):
+    """Unwrap only a completed assistant message, then extract its text."""
+    try:
+        if v2:
+            finish_reason = response["finish_reason"]
+            message, = response["messages"]
+        else:
+            choice, = response["choices"]
+            finish_reason = choice["finish_reason"]
+            message = choice["message"]
+        if finish_reason != "stop" or message.get("refusal"):
+            raise GenerationError("ГигаЧат не завершил черновик или отклонил запрос")
+        if message.get("role", "assistant") != "assistant" or message.get("tool_calls") or message.get("function_call"):
+            raise DraftFormatError("ГигаЧат вернул служебный ответ вместо черновика")
+        content = message["content"]
+        if v2:
+            if not isinstance(content, list) or not all(isinstance(part.get("text"), str) for part in content):
+                raise DraftFormatError("ГигаЧат вернул сообщение без текстовых частей")
+            content = "".join(part["text"] for part in content)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise DraftFormatError("ГигаЧат вернул ответ без завершённого сообщения") from None
+    if not isinstance(content, str) or not content.strip():
+        raise DraftFormatError("ГигаЧат вернул пустой черновик")
+
+    content = content.strip()
+    fenced_json = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", content, re.I | re.S)
+    if fenced_json:
+        content = fenced_json[1].strip()
+    if fenced_json or content.startswith(("{", "[", "```")):
+        try:
+            wrapped = json.loads(content)
+        except ValueError:
+            raise DraftFormatError("ГигаЧат вернул некорректную обёртку черновика") from None
+        if not isinstance(wrapped, dict) or set(wrapped) != {"text"} or not isinstance(wrapped["text"], str):
+            raise DraftFormatError("ГигаЧат вернул обёртку без единственного поля text")
+        content = wrapped["text"].strip()
+    if not content:
+        raise DraftFormatError("ГигаЧат вернул пустой черновик")
+    return content
 
 
 class GigaChatClient:
@@ -301,7 +353,7 @@ class GigaChatClient:
             "Внешний текст должен быть нейтральным; контекст отношений влияет только на тон. "
             "В кратком стиле уложись в две короткие фразы. Тёплый стиль допускает вежливое предложение без давления. "
             "Не добавляй объяснений, подписи сотрудника или вариантов сообщения. Учитывай max_chars. "
-            "Не более одного вопроса. Верни только JSON с единственным строковым полем text."
+            "Не более одного вопроса. Верни только текст для пациента."
         )
         if context.get("task") == "internal_review":
             system = (
@@ -309,14 +361,18 @@ class GigaChatClient:
                 "Предложи сверить план и статус этапа в системе клиники и уточнить уместность связи. "
                 "Не делай медицинских выводов и не утверждай, что лечение завершено или контакт нужен. "
                 "Не добавляй имена, даты, номера, диагнозы и названия услуг. "
-                "Верни JSON с единственным строковым полем text, до 500 символов."
+                "Верни только текст заметки, до 500 символов."
             )
-        payload = {"model":self.model,"temperature":0.2,"max_tokens":350,
-            "messages":[{"role":"system","content":system},
-                        {"role":"user","content":json.dumps(context,ensure_ascii=False)}],
-            "response_format":{"type":"json_schema","strict":True,"schema":{
-                "type":"object","properties":{"text":{"type":"string"}},
-                "required":["text"],"additionalProperties":False}}}
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
+        v2 = urlparse(self.base_url).path.endswith("/v2")
+        if v2:
+            payload = {"model": self.model, "messages": [
+                {"role": message["role"], "content": [{"text": message["content"]}]} for message in messages
+            ], "model_options": {"response_format": {"type": "text"}}}
+        else:
+            payload = {"model": self.model, "temperature": 0.2, "max_tokens": 350,
+                       "messages": messages, "response_format": {"type": "text"}}
         for attempt in range(2):
             try:
                 response = self._request(self.base_url+"/chat/completions",{
@@ -330,18 +386,21 @@ class GigaChatClient:
                     self.access_token, self.expires_at = "",0
                     continue
                 raise GenerationError(f"GigaChat вернул HTTP {code}; используется шаблон") from exc
+        return draft_text(response, v2=v2)
+
+
+def validated_draft(client, context, validate, revision):
+    try:
+        text = client.generate(context)
+    except DraftFormatError:
+        pass
+    else:
         try:
-            choice = response["choices"][0]
-            if choice.get("finish_reason") != "stop":
-                raise GenerationError("Ответ модели не завершён или отклонён")
-            result = json.loads(choice["message"]["content"])
-            if not isinstance(result,dict) or set(result) != {"text"}:
-                raise GenerationError("Ответ не соответствует схеме")
-            if not isinstance(result["text"], str):
-                raise GenerationError("Ответ не соответствует схеме")
-            return result["text"]
-        except (KeyError,IndexError,TypeError,ValueError,AttributeError) as exc:
-            raise GenerationError("Ответ GigaChat не соответствует ожидаемому формату") from exc
+            return validate(text)
+        except GenerationError:
+            pass
+    # Retry only on output errors. The rejected answer stays local.
+    return validate(client.generate({**context, "revision": revision}))
 
 
 def generate_draft(candidate, channel="Мессенджер", tone="Нейтральный", client=None,
@@ -356,14 +415,10 @@ def generate_draft(candidate, channel="Мессенджер", tone="Нейтра
         client = client or GigaChatClient()
         if not client.configured:
             raise GenerationError("Ключ GigaChat не настроен")
-        text = client.generate(ai_context)
-        try:
-            text = personalize_message(text, name, context)
-        except GenerationError:
-            # Retry with fixed guidance. The rejected draft stays local.
-            text = personalize_message(client.generate({
-                **ai_context, "revision": "Сократи текст. Сохрани цель, ситуацию, период визита и способ ответа."
-            }), name, context)
+        text = validated_draft(
+            client, ai_context, lambda text: personalize_message(text, name, context),
+            "Верни только текст сообщения. Сократи его и сохрани цель, ситуацию, период визита и способ ответа.",
+        )
         return Draft(text, "GigaChat", client.model)
     except GenerationError as exc:
         template = fallback_text(context)
@@ -380,6 +435,7 @@ def generate_review(candidate, client=None):
         client = client or GigaChatClient()
         if not client.configured:
             raise GenerationError("Ключ GigaChat не настроен")
-        return Draft(validate_review(client.generate(context)), "GigaChat", client.model)
+        text = validated_draft(client, context, validate_review, "Верни только короткий текст заметки.")
+        return Draft(text, "GigaChat", client.model)
     except GenerationError as exc:
         return Draft(review_fallback(candidate), "Шаблон", "", str(exc))

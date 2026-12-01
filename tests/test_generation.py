@@ -1,10 +1,11 @@
 import json
 import unittest
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from urllib.error import HTTPError
 
-from ilfa.generation import GigaChatClient, GenerationError, build_context, generate_draft, validate_message
+from ilfa.generation import GigaChatClient, GenerationError, build_context, contact_name, generate_draft, validate_message
 from ilfa.model import Service, Visit
 from ilfa.rules import Candidate, Signal, RETURN, REVIEW
 
@@ -18,6 +19,58 @@ SAFE="Здравствуйте! Это клиника «Ильфа». Подоб
 
 
 class GenerationTests(unittest.TestCase):
+    def test_completed_review_accepts_plain_text_and_legacy_json_without_a_placeholder_greeting(self):
+        reviewed = replace(candidate(REVIEW), invitation_approved=True)
+        reviewed = replace(reviewed, action=replace(reviewed.action, visit=replace(
+            reviewed.action.visit, patient="фамилия 778 имя 778"
+        )))
+        message = "Здравствуйте! Это клиника «Ильфа». Хотите подобрать время для следующего визита?"
+        wrapped = json.dumps({"text": message}, ensure_ascii=False)
+        for content in (message, wrapped, "```json\n" + wrapped + "\n```"):
+            with self.subTest(content=content):
+                def transport(url, headers, body):
+                    payload = json.loads(body)
+                    self.assertEqual(payload["response_format"], {"type": "text"})
+                    self.assertNotIn("778", str(payload))
+                    return {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+
+                client = GigaChatClient(access_token="test", transport=transport)
+                result = generate_draft(reviewed, tone="Тёплый", client=client, verified=True,
+                                        name=contact_name(reviewed.action.visit))
+                self.assertEqual((result.provider, result.text), ("GigaChat", message))
+
+    def test_v2_uses_text_parts_in_request_and_response(self):
+        def transport(url, headers, body):
+            payload = json.loads(body)
+            self.assertTrue(url.endswith("/v2/chat/completions"))
+            self.assertEqual(payload["model_options"]["response_format"], {"type": "text"})
+            self.assertEqual(json.loads(payload["messages"][1]["content"][0]["text"])["clinic"], "Ильфа")
+            return {"finish_reason": "stop", "messages": [
+                {"role": "assistant", "content": [{"text": SAFE[:20]}, {"text": SAFE[20:]}]}
+            ]}
+
+        model = GigaChatClient(access_token="test", base_url="https://api.giga.chat/v2", transport=transport)
+        self.assertEqual(model.generate(build_context(candidate())), SAFE)
+
+    def test_invalid_format_retries_once_but_refusal_stops(self):
+        responses = [{"choices": [{"finish_reason": "stop", "message": {"content": "{uncLOSED"}}]},
+                     {"choices": [{"finish_reason": "stop", "message": {"content": SAFE}}]}]
+        payloads = []
+
+        def transport(url, headers, body):
+            payloads.append(json.loads(body))
+            return responses.pop(0)
+
+        client = GigaChatClient(access_token="test", transport=transport)
+        self.assertEqual(generate_draft(candidate(), client=client, verified=True).provider, "GigaChat")
+        self.assertEqual(len(payloads), 2)
+        self.assertNotIn("uncLOSED", str(payloads[1]))
+        for reason, message in (("length", {"content": SAFE}), ("stop", {"content": SAFE, "refusal": "test"})):
+            payloads.clear()
+            responses.append({"choices": [{"finish_reason": reason, "message": message}]})
+            self.assertEqual(generate_draft(candidate(), client=client, verified=True).provider, "Шаблон")
+            self.assertEqual(len(payloads), 1)
+
     def test_only_allowlisted_context_leaves_application(self):
         requests=[]
         def transport(url,headers,body):

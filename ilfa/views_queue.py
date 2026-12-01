@@ -8,7 +8,7 @@ import streamlit as st
 
 from ilfa.generation import (
     GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
-    generate_draft, generate_review, patient_name, validate_personalized_message,
+    contact_name, generate_draft, generate_review, validate_personalized_message,
     CONTACT_SITUATIONS, REPLY_OPTIONS, VISIT_WINDOWS,
 )
 from ilfa.rules import RULES
@@ -237,7 +237,7 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                 "window": st.selectbox("Какое время можно предложить", VISIT_WINDOWS, key=f"window-{key}"),
             }
         context = build_context(candidate, channel, tone, **options)
-        name = patient_name(signal.visit)
+        name = contact_name(signal.visit)
         client = None
         try:
             client = configured_gigachat_client()
