@@ -8,11 +8,12 @@ import streamlit as st
 
 from ilfa.generation import (
     GigaChatClient, GenerationError, TONES, LIMITS, PROMPT_VERSION, build_context,
-    fallback_text, generate_draft, generate_review, patient_name, personalize_message,
-    validate_personalized_message, review_context, review_fallback,
+    generate_draft, generate_review, patient_name, validate_personalized_message, review_context,
+    CONTACT_SITUATIONS, REPLY_OPTIONS, VISIT_WINDOWS,
 )
 from ilfa.rules import INTERNAL_RULES, RULES
 from ilfa.ui_format import day_label, money
+from ilfa.views_draft_experiment import experiment_view
 from ilfa.workflow import (
     CONTACT_OUTCOMES, STATUSES, confirm_review, load_state, patient_ref,
     record_contact, save_draft, save_patient,
@@ -176,15 +177,13 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
             except GenerationError as exc:
                 st.error(str(exc))
                 review_client, has_review_ai = None, False
-            ai_column, template_column = st.columns(2)
-            if ai_column.button("Подготовить заметку с GigaChat", disabled=not has_review_ai, key=f"review-ai-{ref}-{signal.visit.id}"):
+            note_label = "Подготовить заметку с GigaChat" if has_review_ai else "Подставить шаблон заметки"
+            if st.button(note_label, key=f"review-ai-{ref}-{signal.visit.id}"):
                 with st.spinner("Готовлю заметку…"):
                     generated = generate_review(candidate, review_client)
                 st.session_state[review_key] = generated.text
                 if generated.fallback_reason:
                     st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
-            if template_column.button("Подставить шаблон заметки", key=f"review-template-{ref}-{signal.visit.id}"):
-                st.session_state[review_key] = review_fallback(candidate)
             if not has_review_ai:
                 st.caption("Для заметки GigaChat настройте ключ подключения.")
             with st.form(f"review-{ref}-{signal.visit.id}"):
@@ -222,7 +221,16 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
         channel_col, tone_col = st.columns(2)
         channel = channel_col.selectbox("Канал", tuple(LIMITS), key=f"draft-channel-{key}")
         tone = tone_col.selectbox("Стиль", TONES, key=f"draft-tone-{key}")
-        context = review_context(candidate) if review else build_context(candidate, channel, tone)
+        options = {}
+        if not review:
+            with st.expander("Уточнить условия контакта", expanded=allowed):
+                st.caption("Укажи только то, что подтверждено в карточке или разговоре с пациентом.")
+                options = {
+                    "situation": st.selectbox("Ситуация", CONTACT_SITUATIONS, key=f"situation-{key}"),
+                    "reply": st.selectbox("Как продолжить контакт", REPLY_OPTIONS, key=f"reply-{key}"),
+                    "window": st.selectbox("Какое время можно предложить", VISIT_WINDOWS, key=f"window-{key}"),
+                }
+        context = review_context(candidate) if review else build_context(candidate, channel, tone, **options)
         name = patient_name(signal.visit)
         client = None
         try:
@@ -230,36 +238,26 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
         except GenerationError as exc:
             st.error(str(exc))
         has_ai = client is not None and client.configured
-        editor = f"editor-{key}-{channel}-{tone}"
-        ai, template = st.columns(2)
-        if ai.button("Создать с GigaChat", type="primary", disabled=not allowed or not has_ai, key=f"ai-{key}"):
-            with st.spinner("Готовлю черновик…"):
-                generated = generate_draft(candidate, channel, tone, client, verified=allowed)
+        editor = f"editor-{key}-{channel}-{tone}-{tuple(options.values())}"
+        label = "Создать с GigaChat" if has_ai else "Создать по шаблону"
+        if st.button(label, type="primary", disabled=not allowed, key=f"ai-{key}"):
             try:
-                text = personalize_message(generated.text, name, context)
-                st.session_state[editor] = text
-                st.session_state[editor + "-source"] = (generated.provider, generated.model, text)
-                if generated.fallback_reason:
-                    st.info(f"{generated.fallback_reason}. Подставлен шаблон.")
+                with st.spinner("Готовлю черновик…"):
+                    generated = generate_draft(candidate, channel, tone, client, verified=allowed, name=name, **options)
+                st.session_state[editor] = generated.text
+                st.session_state[editor + "-source"] = generated
             except GenerationError as exc:
                 st.error(str(exc))
-        template_text = ""
-        if not review:
-            try:
-                template_text = personalize_message(fallback_text(context), name, context)
-            except GenerationError:
-                template_text = fallback_text(context)
-                st.warning("Имя и фамилия не помещаются в шаблон. Отредактируйте сообщение с учётом лимита канала.")
-        if template.button("Подставить шаблон", disabled=not allowed, key=f"template-{key}"):
-            text = template_text
-            st.session_state[editor] = text
-            st.session_state[editor + "-source"] = ("Шаблон", "", text)
-        st.session_state.setdefault(editor, template_text)
+        st.session_state.setdefault(editor, "")
         text = st.text_area("Текст сообщения", key=editor, height=125, disabled=review)
         st.caption(f"{len(text)} / {LIMITS[channel]} символов")
-        provider, model, original = st.session_state.get(editor + "-source", ("Шаблон", "", template_text))
-        st.caption(f"Источник · {provider}" + (f" · {model}" if model else ""))
-        if st.button("Сохранить редакцию", disabled=not allowed or len(text) > LIMITS[channel], key=f"save-draft-{key}"):
+        source = st.session_state.get(editor + "-source")
+        provider, model, original = (source.provider, source.model, source.text) if source else ("Вручную", "", text)
+        if text:
+            st.caption(f"Источник · {provider}" + (f" · {model}" if model else ""))
+        if source and source.fallback_reason:
+            st.info(f"{source.fallback_reason}. Подставлен шаблон.")
+        if st.button("Сохранить редакцию", disabled=not allowed or not text.strip() or len(text) > LIMITS[channel], key=f"save-draft-{key}"):
             try:
                 checked_text = validate_personalized_message(text, name, context)
                 if text != original:
@@ -290,6 +288,8 @@ def contact_view(candidate, state, record, reason, as_of, workflow_path, cooldow
                         st.warning("Доступные модели · " + ", ".join(connection["models"]))
                 except GenerationError as exc:
                     st.error(str(exc))
+        if not review:
+            experiment_view(candidate, client, context, options, allowed, workflow_path, key)
 
     with result_tab:
         st.subheader("Зафиксировать результат")
